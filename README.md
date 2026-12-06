@@ -12,6 +12,27 @@ A native inference engine for **LittleBit** models on Apple Silicon. LittleBit (
 
 It is the LittleBit engine of Rokaiko, published on its own.
 
+## What it can and can't do today
+
+**It runs:**
+
+- **LittleBit GGUF files**: GGUF v3 files whose `general.architecture` metadata key is `littlebit`. There is no special header; it is the same standard key every GGUF file has (ordinary files say `llama`, `qwen3` and so on). The engine reads that key and refuses any other value with "not a LittleBit model".
+- **Original Hugging Face LittleBit checkpoints**: a single `model.safetensors` file with `config.json` next to it, in the layout described in [docs/LITTLEBIT.md](docs/LITTLEBIT.md). `rokaiko-lb-convert` turns these into a LittleBit GGUF.
+- **One base architecture: dense Qwen3** (`littlebit.base_architecture` = `qwen3`), with untied embeddings and the residual LittleBit path. Any model size with that architecture should load; the 8B model is the one tested.
+- **Greedy generation, perplexity and benchmarking** through `rokaiko-lb-run`, using the model's own chat template via llama.cpp's built-in formatter.
+
+**It doesn't run:**
+
+- **Ordinary GGUF models**, such as a Llama or Qwen `Q4_K_M` download. Those store normal quantized weight blocks, and the engine only has kernels for LittleBit's packed sign matrices. (Format version 2 does use Q4_K/Q6_K/Q8_0 blocks, but only for the embeddings and the output layer.) Use [llama.cpp](https://github.com/ggml-org/llama.cpp) for those files. The reverse holds too: llama.cpp refuses LittleBit files with "unknown model architecture", on purpose, so it can't misread them.
+- **Other architectures**: Llama, Mistral, Gemma, Qwen3.5 (linear attention), mixture-of-experts models, or tied-embedding models.
+- **Sharded safetensors checkpoints** (`model-00001-of-0000N.safetensors`). Merge them into one file first.
+- **Non-Apple hardware.** It needs macOS on Apple Silicon (Metal and Accelerate).
+- **Training.** The engine runs LittleBit models; it doesn't create them, and this repository has no training tools.
+
+**Not yet built:** sampling in `rokaiko-lb-run` other than greedy (the engine returns logits, so a host app can apply any sampler, as Rokaiko does with llama.cpp's), a server or library API beyond the C++ classes, a half-precision KV cache, and measurements on M1–M4.
+
+**Telling files apart in your own app:** call `rokaiko::lb::gguf_architecture()` from `src/lb_gguf.hpp`. It reads only the metadata keys, so it works on any GGUF. Send `littlebit` files to this engine and everything else to llama.cpp. This is how Rokaiko supports both kinds.
+
 ## Results (Qwen3-8B LittleBit checkpoint, Apple M5)
 
 | Package | File | WikiText-2 ppl | Decode | Prefill (582 tokens) |
