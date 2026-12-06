@@ -1,0 +1,21 @@
+Rokaiko LB Engine
+Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+https://github.com/KaliforniaGator/rokaiko-lb-engine
+
+This product includes software developed as part of the Rokaiko project.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE). If you
+redistribute this software or a work derived from it, in source or binary
+form, Section 4(d) of the license requires you to include this NOTICE file
+(or its attribution notices) with it, for example in your documentation or
+in an "about" or "credits" screen.
+
+The engine implements the method described in:
+  "LittleBit: Ultra Low-Bit Quantization via Latent Factorization",
+  arXiv:2506.13771 (NeurIPS 2025).
+It contains no code from the authors' reference implementation.
+
+Third-party software fetched at build time (not included in this repository):
+  - nlohmann/json (MIT License), https://github.com/nlohmann/json
+  - llama.cpp / ggml (MIT License), https://github.com/ggml-org/llama.cpp
+    used only by the optional tools and one cross-check test.
