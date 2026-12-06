@@ -1,0 +1,63 @@
+name: Performance report
+description: Share speed or accuracy measurements, especially on chips other than the M5.
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Measurements from other Apple chips are very welcome: so far only the M5 has been measured, and the M1–M4 prefill path is untested. Results that are slower than expected are useful too.
+
+  - type: input
+    id: chip
+    attributes:
+      label: Chip
+      placeholder: "e.g. M1, 8-core GPU, 16 GB"
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Engine commit
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model file
+      description: Name, embedding and lm_head types, and file size.
+      placeholder: "e.g. littlebit-qwen3-8b-0.55bpw, Q4_K / Q6_K, 1.35 GB"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: For example `rokaiko-lb-run --model model.gguf --chat "..." --bench 5`.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: The full output (the `--bench` JSON, or perplexity), including which prefill kernels were reported.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything unusual, such as other apps running, low power mode, or a comparison with llama.cpp on the same machine.

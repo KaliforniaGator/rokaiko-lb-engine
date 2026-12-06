@@ -1,0 +1,93 @@
+name: Bug report
+description: Something doesn't build, crashes, or gives a wrong result.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. **Security problems** (for example a model file that corrupts memory) must not be reported here: use the Security tab's "Report a vulnerability" instead. Please don't attach model files.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and output
+      description: The exact command you ran and its full output. This is formatted as code automatically.
+      render: shell
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Build (CMake, compiler, linking)
+        - Metal backend
+        - CPU backend
+        - Model loading (GGUF or safetensors)
+        - rokaiko-lb-convert
+        - rokaiko-lb-run
+        - Python scripts
+        - Docs
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: cpu-check
+    attributes:
+      label: Does the CPU backend give the same result?
+      description: For wrong results, run the same command with `--backend cpu`.
+      options:
+        - Not applicable (build problem or crash before running)
+        - "Yes, the CPU backend has the same problem"
+        - "No, only the Metal backend is wrong"
+        - I didn't try
+    validations:
+      required: true
+
+  - type: input
+    id: chip
+    attributes:
+      label: Chip
+      placeholder: "e.g. M2 Pro, 19-core GPU, 32 GB"
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "e.g. macOS 15.2"
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Engine commit
+      description: Output of `git rev-parse --short HEAD`.
+      placeholder: "e.g. 48df255"
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Name, where it came from, and file size. Don't attach the file.
+      placeholder: "e.g. littlebit-qwen3-8b-0.55bpw, converted with --embd-type q4_k, 1.35 GB"
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Build options, Xcode version, environment variables such as ROKAIKO_LB_PREFILL, or anything else that might matter.

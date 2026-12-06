@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/KaliforniaGator/rokaiko-lb-engine/security/advisories/new
+    about: Report security problems privately. Please don't open a public issue for them.
+  - name: Contributing guide
+    url: https://github.com/KaliforniaGator/rokaiko-lb-engine/blob/main/CONTRIBUTING.md
+    about: How to set up a build and what a pull request needs.

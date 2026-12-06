@@ -80,7 +80,7 @@ If the bug is a wrong result, also run with `--backend cpu` and say whether the 
 
 ## Reporting security issues
 
-Please don't open a public issue for a security problem, such as a crafted model file that causes memory corruption. Report it privately through the repository's **Security** tab ("Report a vulnerability").
+Please don't open a public issue for a security problem, such as a crafted model file that causes memory corruption. Report it privately through the repository's **Security** tab ("Report a vulnerability"). See [SECURITY.md](SECURITY.md) for what to include and what to expect.
 
 ## Code of conduct
 
