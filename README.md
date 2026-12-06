@@ -1,4 +1,8 @@
-# Rokaiko LB Engine
+<p align="center">
+  <img src="docs/assets/roki.svg" alt="Roki, the Rokaiko mascot" width="160">
+</p>
+
+<h1 align="center">Rokaiko LB Engine</h1>
 
 A native inference engine for **LittleBit** models on Apple Silicon. LittleBit ([arXiv:2506.13771](https://arxiv.org/abs/2506.13771), NeurIPS 2025) quantizes each linear layer to about 0.55 bits per weight by factorizing it into two ±1 sign matrices and a few scale vectors. This engine runs those models directly, with no dense weights rebuilt:
 
@@ -74,5 +78,7 @@ The engine is Apache 2.0. **Models are licensed separately.** The checkpoint use
 Licensed under the [Apache License, Version 2.0](LICENSE).
 
 If you redistribute this engine or a work based on it, in source or binary form, you must include the [NOTICE](NOTICE) file (or its attribution text), keep the copyright and license headers in the source files, and state the files you changed. Shipping it inside an app counts: put the NOTICE text in your documentation or your credits screen.
+
+The Roki mascot artwork (`docs/assets/roki.svg`) and the Rokaiko name are not covered by the Apache license: all rights reserved. You may show the unmodified artwork when referring to this project, but not use it as a logo or branding for your own work.
 
 Suggested credit line: *"Uses the Rokaiko LB Engine (https://github.com/KaliforniaGator/rokaiko-lb-engine), licensed under Apache 2.0."*

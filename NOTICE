@@ -10,6 +10,9 @@ form, Section 4(d) of the license requires you to include this NOTICE file
 (or its attribution notices) with it, for example in your documentation or
 in an "about" or "credits" screen.
 
+The Roki mascot artwork (docs/assets/roki.svg) and the Rokaiko name are
+not licensed under the Apache License; all rights reserved.
+
 The engine implements the method described in:
   "LittleBit: Ultra Low-Bit Quantization via Latent Factorization",
   arXiv:2506.13771 (NeurIPS 2025).
