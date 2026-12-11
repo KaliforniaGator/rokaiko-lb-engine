@@ -71,7 +71,7 @@ This fetches nlohmann/json and the pinned llama.cpp release (v1.1.0). llama.cpp 
 - `-DLB_BLAS=accelerate|openblas|builtin` picks the dense matrix multiply used by the CPU backend's prefill: Accelerate is the macOS default; the built-in kernel is the Linux default and needs nothing; `openblas` uses OpenBLAS (`libopenblas-dev`) and is faster for long prompts.
 - `-DLB_X86_AVX2=OFF` gives x86-64 CPUs without AVX2 and FMA (before 2013) the scalar kernels. arm64 always uses NEON.
 
-On Linux the same commands build the CPU backend; `rokaiko-lb-run` defaults to `--backend cpu` there and reports its kernels (for example `cpu avx2/builtin`). The CPU backend is checked against the float64 reference with NEON, AVX2 and scalar kernels (`scripts/test-families.sh`). It computes the same thing as the Metal backend but is much slower for long prompts.
+On Linux the same commands build the CPU backend; `rokaiko-lb-run` defaults to `--backend cpu` there and reports its kernels (for example `cpu avx2/builtin`). The CPU backend is checked against the float64 reference with NEON, AVX2 and scalar kernels (`scripts/test-families.sh`), on Linux x86-64 and arm64 in CI on every push. It computes the same thing as the Metal backend but is much slower for long prompts.
 
 ## Use
 

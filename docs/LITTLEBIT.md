@@ -292,4 +292,5 @@ For comparison, Qwen3-8B Q4_K_M from llama.cpp is about 5.0 GB, but its quality 
 ## Portable CPU backend (2026-12-10)
 - **What:** the CPU backend builds on Linux and Intel Macs as well as Apple Silicon. Its SIMD is NEON on arm64, AVX2+FMA on x86-64, or scalar; its prefill matrix multiply is Accelerate, OpenBLAS or a built-in kernel (`LB_BLAS`). `rokaiko-lb-run` reports which (`cpu avx2/builtin`).
 - **Checked:** the 10 synthetic variants of `scripts/test-families.sh` pass on four builds made on an M5: NEON + Accelerate, NEON + built-in, scalar + built-in, and x86-64 AVX2 + built-in under Rosetta.
-- **Not yet checked:** a native Linux build, and CPU speed.
+- **Linux, in CI (2026-12-11):** GitHub Actions builds the engine and tools on Ubuntu 24.04 with GCC and runs the unit tests and the 10 family checks in five variants: x86-64 with AVX2, scalar and OpenBLAS; arm64 with NEON and OpenBLAS. All pass. The first run found two macOS-only assumptions that Mac builds could not show: CommonCrypto for the vocab cache hash (now a portable SHA-256) and `CMAKE_OSX_ARCHITECTURES` set on every platform (ggml then built ARM kernels on x86-64).
+- **Not yet checked:** CPU speed on Linux.
