@@ -32,7 +32,7 @@ It is the LittleBit engine of Rokaiko, published on its own.
 - **Ordinary GGUF models**, such as a Llama or Qwen `Q4_K_M` download. Those store normal quantized weight blocks, and the engine only has kernels for LittleBit's packed sign matrices. (Format version 2 does use Q4_K/Q6_K/Q8_0 blocks, but only for the embeddings and the output layer.) Use [llama.cpp](https://github.com/ggml-org/llama.cpp) for those files. The reverse holds too: llama.cpp refuses LittleBit files with "unknown model architecture", on purpose, so it can't misread them.
 - **Other architectures**: Mistral with sliding-window attention, Gemma, Qwen3.5 (linear attention), mixture-of-experts models, Llama with attention biases. Head sizes other than 64 and 128 run on the CPU backend only.
 - **Sharded safetensors checkpoints** (`model-00001-of-0000N.safetensors`). Merge them into one file first.
-- **GPUs other than Apple's.** Linux, Windows and Intel Macs get the CPU backend only (see [Build](#build)); there is no CUDA or Vulkan backend yet (a Vulkan backend for Windows is planned).
+- **Fast inference on GPUs other than Apple's, yet.** The Vulkan backend (`-DLB_VULKAN=ON`, see [Vulkan](#vulkan-backend)) runs on Windows and Linux GPUs and is checked for correctness, but its kernels are not tuned and have not been timed on a Windows or Linux GPU. There is no CUDA backend.
 - **Training.** The engine runs LittleBit models; it doesn't create them, and this repository has no training tools.
 
 **Not yet built:** sampling in `rokaiko-lb-run` other than greedy (the engine returns logits, so a host app can apply any sampler, as Rokaiko does with llama.cpp's), a server or library API beyond the C++ classes, a half-precision KV cache, and measurements on M1–M4.
@@ -83,6 +83,12 @@ ctest --test-dir build --output-on-failure
 ```
 
 The family checks run in Git Bash: `PYTHON=python BUILD=build ./scripts/test-families.sh`. CI checks x86-64 (AVX2 and scalar with clang-cl, AVX2 with MSVC) and arm64 (NEON with clang-cl) on every push. Paths are UTF-8 throughout, so model paths with any characters work.
+
+### Vulkan backend
+
+`-DLB_VULKAN=ON` adds a Vulkan 1.2 GPU backend, the counterpart of Metal for Windows and Linux: `rokaiko-lb-run --backend vulkan`. The build needs `glslangValidator` (from the Vulkan SDK or a `glslang-tools` package); without it CMake builds glslang from its pinned release. The Vulkan headers come from the system or the pinned Khronos release. Nothing is linked: the Vulkan loader (`vulkan-1.dll`, `libvulkan.so.1`) is opened when the backend starts, so the same build runs on machines without Vulkan and the other backends still work. The device needs `bufferDeviceAddress` and subgroup arithmetic, which current AMD, NVIDIA, Intel and Qualcomm drivers have. Discrete GPUs are preferred; `ROKAIKO_LB_VULKAN_DEVICE=<index>` picks another. `ROKAIKO_LB_VULKAN_PROFILE=1` prints the GPU time of each kernel when the run ends, where the driver supports timestamps.
+
+It also runs on macOS through MoltenVK (`brew install molten-vk vulkan-loader glslang`), which is how it is developed; Metal stays the macOS backend.
 
 ## Use
 
