@@ -3,8 +3,10 @@
 // rokaiko-lb-convert: LittleBit Hugging Face checkpoint -> Rokaiko LittleBit GGUF (LB-3).
 //
 //   rokaiko-lb-convert <hf_model_dir> <out.gguf> [--name NAME] [--license L] [--source-url URL] [--no-verify]
-//                      [--embd-type T] [--output-type T]
+//                      [--embd-type T] [--output-type T] [--no-tokenizer]
 //
+// --no-tokenizer writes a model without tokenizer keys, for synthetic parity
+// test models (scripts/littlebit/make_synthetic.py) that have none.
 // --embd-type and --output-type (bf16, q8_0, q6_k, q4_k) quantize token_embd
 // and output (lm_head) with ggml's own quantizers, no importance matrix (LB-4).
 // The defaults are q4_k and q6_k, the recommended package (see the
@@ -64,6 +66,35 @@ bool looks_special(const std::string & t) {
            t == "<mask>";
 }
 
+// Every Split regex and whether a Digits(individual) step is in the HF pre-tokenizer.
+void collect_pre(const json & p, std::vector<std::string> & regexes, bool & digits) {
+    if (p.is_null()) return;
+    const std::string type = p.value("type", "");
+    if (type == "Sequence")
+        for (const auto & q : p.at("pretokenizers")) collect_pre(q, regexes, digits);
+    else if (type == "Split" && p.contains("pattern") && p["pattern"].contains("Regex"))
+        regexes.push_back(p["pattern"]["Regex"].get<std::string>());
+    else if (type == "Digits" && p.value("individual_digits", false)) digits = true;
+}
+
+// llama.cpp's pre-tokenizer name for this tokenizer.json, from its regexes. Only the
+// families the engine runs are recognized; anything else is refused, never guessed.
+std::string detect_pre(const json & tok) {
+    std::vector<std::string> rx;
+    bool                     digits = false;
+    collect_pre(tok.value("pre_tokenizer", json()), rx, digits);
+    auto has = [&](const char * needle) {
+        for (const auto & r : rx)
+            if (r.find(needle) != std::string::npos) return true;
+        return false;
+    };
+    const bool letters = has(R"([^\r\n\p{L}\p{N}]?\p{L}+)");
+    if (letters && has(R"(\p{N}{1,3})")) return "llama-bpe";  // Llama 3
+    if (letters && has(R"(\p{N}|)")) return "qwen2";          // Qwen2, Qwen2.5, Qwen3
+    if (rx.empty() && digits) return "smollm";                                        // SmolLM/SmolLM2: digits + GPT-2 byte level
+    throw std::runtime_error("unrecognized pre-tokenizer in tokenizer.json; add its llama.cpp name to detect_pre");
+}
+
 // Adds the tokenizer.* keys from an HF BPE tokenizer.
 void add_tokenizer(GgufWriter & w, const std::string & dir, const json & cfg) {
     const json tok  = read_json(dir + "/tokenizer.json");
@@ -113,18 +144,22 @@ void add_tokenizer(GgufWriter & w, const std::string & dir, const json & cfg) {
         if (it == vocab.end()) throw std::runtime_error(key + " is not in the vocabulary");
         return static_cast<uint32_t>(it->second);
     };
+    const std::string pre = detect_pre(tok);
     w.str("tokenizer.ggml.model", "gpt2");
-    w.str("tokenizer.ggml.pre", "qwen2");
+    w.str("tokenizer.ggml.pre", pre);
     w.arr_str("tokenizer.ggml.tokens", tokens);
     w.arr_i32("tokenizer.ggml.token_type", types);
     w.arr_str("tokenizer.ggml.merges", merges);
+    auto present = [&](const char * key) { return tcfg.contains(key) && !tcfg[key].is_null(); };
     w.u32("tokenizer.ggml.eos_token_id", id_of("eos_token"));
-    w.u32("tokenizer.ggml.padding_token_id", id_of("pad_token"));
-    w.u32("tokenizer.ggml.bos_token_id", cfg.at("bos_token_id").get<uint32_t>());
+    if (present("pad_token")) w.u32("tokenizer.ggml.padding_token_id", id_of("pad_token"));
+    if (cfg.contains("bos_token_id") && !cfg["bos_token_id"].is_null())
+        w.u32("tokenizer.ggml.bos_token_id", cfg["bos_token_id"].get<uint32_t>());
+    else if (present("bos_token")) w.u32("tokenizer.ggml.bos_token_id", id_of("bos_token"));
     w.boolean("tokenizer.ggml.add_bos_token", tcfg.value("add_bos_token", false));
     w.str("tokenizer.chat_template", tcfg.at("chat_template").get<std::string>());
-    std::fprintf(stderr, "tokenizer: %lld tokens (%d control, %d user-defined, %d unused), %zu merges\n",
-                 static_cast<long long>(n), n_control, n_user, n_unused, merges.size());
+    std::fprintf(stderr, "tokenizer: %lld tokens (%d control, %d user-defined, %d unused), %zu merges, pre %s\n",
+                 static_cast<long long>(n), n_control, n_user, n_unused, merges.size(), pre.c_str());
 }
 
 struct Copy {
@@ -210,8 +245,8 @@ double check_quant(const Tensor & src, const QMat & q) {
 
 int main(int argc, char ** argv) {
     std::string dir, out, name, license, source_url;
-    bool        verify = true;
-    WType       embd_type = WType::Q4_K, output_type = WType::Q6_K;  // decision 78
+    bool        verify = true, tokenizer = true;
+    WType       embd_type = WType::Q4_K, output_type = WType::Q6_K;  // the recommended package (docs/LITTLEBIT.md)
     for (int i = 1; i < argc; i++) {
         std::string a    = argv[i];
         auto        next = [&]() -> std::string {
@@ -225,6 +260,7 @@ int main(int argc, char ** argv) {
         else if (a == "--license") license = next();
         else if (a == "--source-url") source_url = next();
         else if (a == "--no-verify") verify = false;
+        else if (a == "--no-tokenizer") tokenizer = false;  // synthetic test models only: the app cannot chat with it
         else if (a == "--embd-type" || a == "--output-type") {
             const std::string v = next();
             if (!wtype_from_name(v, a == "--embd-type" ? embd_type : output_type)) {
@@ -264,9 +300,29 @@ int main(int argc, char ** argv) {
         g.u32("general.alignment", 32);
         if (!license.empty()) g.str("general.license", license);
         if (!source_url.empty()) g.str("general.source.url", source_url);
-        const bool quantized = embd_type != WType::BF16 || output_type != WType::BF16;
-        g.u32("littlebit.format_version", quantized ? 2 : 1);
-        g.str("littlebit.base_architecture", "qwen3");
+        // K-quants need rows that are whole 256-value blocks; other hidden sizes (896, 960) fall back to Q8_0.
+        for (WType * t : {&embd_type, &output_type})
+            if (c.n_embd % wtype_block(*t)) {
+                std::fprintf(stderr, "hidden size %d is not a multiple of %d: using Q8_0 instead of %s\n", c.n_embd,
+                             wtype_block(*t), wtype_name(*t));
+                *t = WType::Q8_0;
+            }
+        // A tied model has one matrix for both roles; it takes the output type, the more precise one.
+        if (c.tied) embd_type = output_type;
+        bool f16_vectors = false;
+        for (const auto & [tn, t] : w->st.tensors()) f16_vectors = f16_vectors || t.dtype == "F16" || t.dtype == "F32";
+        const bool quantized = embd_type != WType::BF16 || (!c.tied && output_type != WType::BF16);
+        const bool v3        = c.arch != "qwen3" || c.tied || c.rope_factor != 0 || f16_vectors;
+        g.u32("littlebit.format_version", v3 ? 3 : quantized ? 2 : 1);
+        g.str("littlebit.base_architecture", c.arch);
+        if (c.tied) g.boolean("littlebit.tied_embeddings", true);
+        if (c.rope_factor != 0) {
+            g.str("littlebit.rope.scaling.type", "llama3");
+            g.f32("littlebit.rope.scaling.factor", c.rope_factor);
+            g.f32("littlebit.rope.scaling.low_freq_factor", c.rope_low_freq);
+            g.f32("littlebit.rope.scaling.high_freq_factor", c.rope_high_freq);
+            g.u32("littlebit.rope.scaling.original_context_length", static_cast<uint32_t>(c.rope_orig_ctx));
+        }
         g.boolean("littlebit.residual", true);
         if (cfg.contains("eff_bit")) g.f32("littlebit.eff_bits", cfg["eff_bit"].get<float>());
         g.u32("littlebit.vocab_size", c.n_vocab);
@@ -280,13 +336,13 @@ int main(int argc, char ** argv) {
         g.u32("littlebit.attention.value_length", c.head_dim);
         g.f32("littlebit.rope.freq_base", c.rope_theta);
         g.f32("littlebit.attention.layer_norm_rms_epsilon", c.rms_eps);
-        add_tokenizer(g, dir, cfg);
+        if (tokenizer) add_tokenizer(g, dir, cfg);
 
         // Tensor copies: source name -> GGUF name. Shapes come from the source;
         // [1, n] scale vectors become [n].
         std::vector<Copy> copies = {{"model.embed_tokens.weight", "token_embd.weight", embd_type},
-                                    {"model.norm.weight", "output_norm.weight"},
-                                    {"lm_head.weight", "output.weight", output_type}};
+                                    {"model.norm.weight", "output_norm.weight"}};
+        if (!c.tied) copies.push_back({"lm_head.weight", "output.weight", output_type});
         const std::pair<const char *, const char *> projs[] = {
             {"self_attn.q_proj", "attn_q"},   {"self_attn.k_proj", "attn_k"}, {"self_attn.v_proj", "attn_v"},
             {"self_attn.o_proj", "attn_output"}, {"mlp.gate_proj", "ffn_gate"}, {"mlp.up_proj", "ffn_up"},
@@ -297,8 +353,13 @@ int main(int argc, char ** argv) {
             const std::string s = "model.layers." + std::to_string(l) + ".", d = "blk." + std::to_string(l) + ".";
             copies.push_back({s + "input_layernorm.weight", d + "attn_norm.weight"});
             copies.push_back({s + "post_attention_layernorm.weight", d + "ffn_norm.weight"});
-            copies.push_back({s + "self_attn.q_norm.weight", d + "attn_q_norm.weight"});
-            copies.push_back({s + "self_attn.k_norm.weight", d + "attn_k_norm.weight"});
+            if (c.qk_norm) {
+                copies.push_back({s + "self_attn.q_norm.weight", d + "attn_q_norm.weight"});
+                copies.push_back({s + "self_attn.k_norm.weight", d + "attn_k_norm.weight"});
+            }
+            if (c.qkv_bias)
+                for (const char * x : {"q", "k", "v"})
+                    copies.push_back({s + "self_attn." + x + "_proj.bias", d + "attn_" + x + ".bias"});
             for (const auto & [hp, gp] : projs)
                 for (const char * res : {"", "_R"})
                     for (const auto & [hs, gs] : parts) {
@@ -314,7 +375,11 @@ int main(int argc, char ** argv) {
             if (!t) throw std::runtime_error("missing tensor " + cp.src);
             std::vector<int64_t> shape = t->shape;
             if (shape.size() == 2 && shape[0] == 1) shape.erase(shape.begin());  // [1, n] -> [n]
-            const uint32_t type = t->dtype == "I32" ? GGML_TYPE_I32_ID : t->dtype == "BF16" ? GGML_TYPE_BF16_ID : 0xffffffffu;
+            const uint32_t type = t->dtype == "I32"    ? GGML_TYPE_I32_ID
+                                  : t->dtype == "BF16" ? GGML_TYPE_BF16_ID
+                                  : t->dtype == "F16"  ? GGML_TYPE_F16_ID
+                                  : t->dtype == "F32"  ? GGML_TYPE_F32_ID
+                                                       : 0xffffffffu;
             if (type == 0xffffffffu) throw std::runtime_error(cp.src + ": unexpected dtype " + t->dtype);
             if (cp.quant != WType::BF16) {
                 const auto tq = std::chrono::steady_clock::now();
@@ -351,7 +416,7 @@ int main(int argc, char ** argv) {
                 if (!b || a->nbytes != b->nbytes || std::memcmp(a->data, b->data, a->nbytes) != 0)
                     throw std::runtime_error("verification failed for " + cp.dst);
             }
-            if (vocab_gguf_bytes(v->gg).empty()) throw std::runtime_error("tokenizer export failed");
+            if (tokenizer && vocab_gguf_bytes(v->gg).empty()) throw std::runtime_error("tokenizer export failed");
             std::fprintf(stderr, "verified: all %zu tensors match the source, model and tokenizer load\n",
                          copies.size());
         }

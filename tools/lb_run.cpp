@@ -35,8 +35,11 @@
 // sequence, the top-16 logits and the logsumexp, for comparison with the
 // NumPy reference.
 
+#if defined(__APPLE__)
 #include <mach/mach.h>
+#endif
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -51,7 +54,9 @@
 #include <nlohmann/json.hpp>
 
 #include "lb_gguf.hpp"
+#if defined(LB_HAVE_METAL)
 #include "lb_metal.hpp"
+#endif
 #include "lb_model.hpp"
 #include "llama.h"
 
@@ -78,6 +83,7 @@ std::vector<int32_t> tokenize(const llama_vocab * vocab, const std::string & tex
 }
 
 std::string piece(const llama_vocab * vocab, int32_t t) {
+    if (!vocab) return " " + std::to_string(t);
     char buf[256];
     int  n = llama_token_to_piece(vocab, t, buf, sizeof buf, 0, true);
     return n > 0 ? std::string(buf, n) : std::string();
@@ -97,10 +103,32 @@ json position_record(const float * lg, int n_vocab) {
 std::unique_ptr<Engine> load_engine(const std::string & backend, const std::string & path, int threads, int ctx,
                                     std::string & err) {
     if (backend == "cpu") return Model::load(path, threads, ctx, err);
+#if defined(LB_HAVE_METAL)
     if (backend == "metal") return MetalModel::load(path, ctx, err);
     err = "unknown backend " + backend + " (metal or cpu)";
+#else
+    (void) ctx;
+    err = backend == "metal" ? std::string("this build has no Metal backend; use --backend cpu")
+                             : "unknown backend " + backend + " (cpu)";
+#endif
     return nullptr;
 }
+
+// "tensor" or "simdgroup" for Metal; for the CPU backend, its SIMD and GEMM ("cpu neon/accelerate").
+const char * prefill_kernels(Engine * e) {
+#if defined(LB_HAVE_METAL)
+    if (auto * mm = dynamic_cast<MetalModel *>(e)) return mm->prefill_kernels();
+#endif
+    (void) e;
+    static const std::string cpu = std::string("cpu ") + simd_name() + "/" + gemm_name();
+    return cpu.c_str();
+}
+
+#if defined(LB_HAVE_METAL)
+constexpr const char * kDefaultBackend = "metal";
+#else
+constexpr const char * kDefaultBackend = "cpu";
+#endif
 
 double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
@@ -109,11 +137,19 @@ double median(std::vector<double> v) {
 
 // Resident set and physical footprint (the figure Activity Monitor shows as Memory).
 std::pair<int64_t, int64_t> memory_now() {
+#if !defined(__APPLE__)
+    long          pages = 0, rss = 0;  // /proc/self/statm: size resident ...; no footprint figure, so RSS twice
+    std::ifstream f("/proc/self/statm");
+    if (!(f >> pages >> rss)) return {0, 0};
+    const int64_t b = static_cast<int64_t>(rss) * sysconf(_SC_PAGESIZE);
+    return {b, b};
+#else
     task_vm_info_data_t    info{};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS)
         return {0, 0};
     return {static_cast<int64_t>(info.resident_size), static_cast<int64_t>(info.phys_footprint)};
+#endif
 }
 
 int argmax(const float * lg, int n) {
@@ -138,7 +174,7 @@ std::string wikitext_join(const std::string & raw) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    std::string model_path, vocab_path, chat, text, tokens_arg, dump, ppl_path, backend = "metal";
+    std::string model_path, vocab_path, chat, text, tokens_arg, dump, ppl_path, backend = kDefaultBackend;
     int         greedy = 0, threads = 8, ctx = 0, chunks = 0, bench = 0, warmup = 1, max_tokens = 128;
     std::string prompt_file, score_path;
     for (int i = 1; i < argc; i++) {
@@ -176,6 +212,12 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "--model is required\n");
         return 2;
     }
+    // --vocab none: no tokenizer (synthetic test models); only --tokens works and output is token ids.
+    const bool no_vocab = vocab_path == "none";
+    if (no_vocab && tokens_arg.empty()) {
+        std::fprintf(stderr, "--vocab none needs --tokens\n");
+        return 2;
+    }
     if (vocab_path.empty()) {
         Gguf        g;
         std::string err;
@@ -194,12 +236,12 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     auto mp       = llama_model_default_params();
     mp.vocab_only = true;
-    llama_model * vm = llama_model_load_from_file(vocab_path.c_str(), mp);
-    if (!vm) {
+    llama_model * vm = no_vocab ? nullptr : llama_model_load_from_file(vocab_path.c_str(), mp);
+    if (!vm && !no_vocab) {
         std::fprintf(stderr, "cannot load vocab %s\n", vocab_path.c_str());
         return 1;
     }
-    const llama_vocab * vocab = llama_model_get_vocab(vm);
+    const llama_vocab * vocab = vm ? llama_model_get_vocab(vm) : nullptr;
 
     // ---------------------------------------------------------------- perplexity
     if (!ppl_path.empty()) {
@@ -244,12 +286,11 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "chunk %d/%d  running ppl %.4f  (%.1f s/chunk)\n", c + 1, use,
                          std::exp(nll / count), (now_s() - t0) / (c + 1));
         }
-        const auto * pm = dynamic_cast<MetalModel *>(model.get());
-        json out = {{"backend", model->name()}, {"prefill_kernels", pm ? pm->prefill_kernels() : "cpu"},
+        json out = {{"backend", model->name()}, {"prefill_kernels", prefill_kernels(model.get())},
                     {"tokens", toks.size()}, {"ctx", ctx}, {"chunks", use}, {"chunks_total", total_chunks},
                     {"scored", count}, {"ppl", std::exp(nll / count)}, {"seconds", now_s() - t0}};
         std::printf("%s\n", out.dump(2).c_str());
-        llama_model_free(vm);
+        if (vm) llama_model_free(vm);
         return 0;
     }
 
@@ -320,13 +361,12 @@ int main(int argc, char ** argv) {
             nll_all += nll, n_all += n, hit_all += hit;
             per.push_back({{"id", q.id}, {"tokens", n}, {"nll_per_token", nll / n}, {"top1", static_cast<double>(hit) / n}});
         }
-        const auto * pm = dynamic_cast<MetalModel *>(model.get());
-        json out = {{"backend", model->name()}, {"prefill_kernels", pm ? pm->prefill_kernels() : "cpu"},
+        json out = {{"backend", model->name()}, {"prefill_kernels", prefill_kernels(model.get())},
                     {"items", seqs.size()}, {"tokens", n_all}, {"nll_per_token", nll_all / n_all},
                     {"solution_ppl", std::exp(nll_all / n_all)}, {"top1", static_cast<double>(hit_all) / n_all},
                     {"seconds", now_s() - t0}, {"per_item", per}};
         std::printf("%s\n", out.dump(2).c_str());
-        llama_model_free(vm);
+        if (vm) llama_model_free(vm);
         return 0;
     }
 
@@ -421,17 +461,18 @@ int main(int argc, char ** argv) {
                     {"decode_tok_s_median", median(decode_tps)},
                     {"rss_bytes", mem.first},
                     {"phys_footprint_bytes", mem.second}};
-        if (auto * mm = dynamic_cast<MetalModel *>(model.get())) {
-            out["metal_allocated_bytes"] = mm->allocated_bytes();
-            out["prefill_kernels"]       = mm->prefill_kernels();
-        }
+#if defined(LB_HAVE_METAL)
+        if (auto * mm = dynamic_cast<MetalModel *>(model.get())) out["metal_allocated_bytes"] = mm->allocated_bytes();
+#endif
+        out["prefill_kernels"] = prefill_kernels(model.get());
+        out["cpu_simd"]        = simd_name();
+        out["cpu_gemm"]        = gemm_name();
         std::printf("%s\n", out.dump(2).c_str());
-        llama_model_free(vm);
+        if (vm) llama_model_free(vm);
         return 0;
     }
-    const auto * mm = dynamic_cast<MetalModel *>(model.get());
-    std::fprintf(stderr, "%s backend%s%s loaded in %.2f s; prompt %zu tokens\n", model->name(),
-                 mm ? ", prefill kernels " : "", mm ? mm->prefill_kernels() : "", load_s, prompt.size());
+    std::fprintf(stderr, "%s backend, prefill kernels %s loaded in %.2f s; prompt %zu tokens\n", model->name(),
+                 prefill_kernels(model.get()), load_s, prompt.size());
 
     json               positions = json::array();
     std::vector<float> lg;
@@ -472,6 +513,6 @@ int main(int argc, char ** argv) {
                   {"positions", positions}};
         std::ofstream(dump) << d.dump() << "\n";
     }
-    llama_model_free(vm);
+    if (vm) llama_model_free(vm);
     return 0;
 }

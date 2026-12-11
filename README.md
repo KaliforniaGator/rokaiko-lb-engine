@@ -18,15 +18,21 @@ It is the LittleBit engine of Rokaiko, published on its own.
 
 - **LittleBit GGUF files**: GGUF v3 files whose `general.architecture` metadata key is `littlebit`. There is no special header; it is the same standard key every GGUF file has (ordinary files say `llama`, `qwen3` and so on). The engine reads that key and refuses any other value with "not a LittleBit model".
 - **Original Hugging Face LittleBit checkpoints**: a single `model.safetensors` file with `config.json` next to it, in the layout described in [docs/LITTLEBIT.md](docs/LITTLEBIT.md). `rokaiko-lb-convert` turns these into a LittleBit GGUF.
-- **One base architecture: dense Qwen3** (`littlebit.base_architecture` = `qwen3`), with untied embeddings and the residual LittleBit path. Any model size with that architecture should load; the 8B model is the one tested.
+- **Three dense base architectures** (format version 3, [docs/LITTLEBIT-GGUF.md](docs/LITTLEBIT-GGUF.md)), always with the residual LittleBit path:
+  - `qwen3`: Qwen3 dense;
+  - `llama`: Llama 3.x with its RoPE scaling, SmolLM2;
+  - `qwen2`: Qwen2/2.5, with q/k/v biases.
+
+  Embeddings may be tied or untied. Metal handles head sizes 64 and 128 and hidden sizes that are multiples of 64. Qwen3 is tested on a trained 8B checkpoint. The other families are tested against the float64 reference on synthetic weights (`scripts/test-families.sh`), including the shapes of Qwen2.5-0.5B, SmolLM2-360M and Qwen3-0.6B, until trained checkpoints of them are public.
+- **LittleBit-2 models** (arXiv:2603.00042). LittleBit-2 changes only how training starts, not the computation, so its models run as they are. FP16 and FP32 scale vectors are accepted.
 - **Greedy generation, perplexity and benchmarking** through `rokaiko-lb-run`, using the model's own chat template via llama.cpp's built-in formatter.
 
 **It doesn't run:**
 
 - **Ordinary GGUF models**, such as a Llama or Qwen `Q4_K_M` download. Those store normal quantized weight blocks, and the engine only has kernels for LittleBit's packed sign matrices. (Format version 2 does use Q4_K/Q6_K/Q8_0 blocks, but only for the embeddings and the output layer.) Use [llama.cpp](https://github.com/ggml-org/llama.cpp) for those files. The reverse holds too: llama.cpp refuses LittleBit files with "unknown model architecture", on purpose, so it can't misread them.
-- **Other architectures**: Llama, Mistral, Gemma, Qwen3.5 (linear attention), mixture-of-experts models, or tied-embedding models.
+- **Other architectures**: Mistral with sliding-window attention, Gemma, Qwen3.5 (linear attention), mixture-of-experts models, Llama with attention biases. Head sizes other than 64 and 128 run on the CPU backend only.
 - **Sharded safetensors checkpoints** (`model-00001-of-0000N.safetensors`). Merge them into one file first.
-- **Non-Apple hardware.** It needs macOS on Apple Silicon (Metal and Accelerate).
+- **GPUs other than Apple's.** Linux and Intel Macs get the CPU backend only (see [Build](#build)); there is no CUDA or Vulkan backend.
 - **Training.** The engine runs LittleBit models; it doesn't create them, and this repository has no training tools.
 
 **Not yet built:** sampling in `rokaiko-lb-run` other than greedy (the engine returns logits, so a host app can apply any sampler, as Rokaiko does with llama.cpp's), a server or library API beyond the C++ classes, a half-precision KV cache, and measurements on M1–M4.
@@ -45,8 +51,8 @@ The perplexity matches the model card to four significant figures, which checks 
 
 ## Requirements
 
-- macOS 13 or later on Apple Silicon (arm64)
-- CMake 3.24+ and Xcode command line tools (C++17)
+- macOS 13 or later on Apple Silicon (arm64) for the Metal backend; or Linux (or an Intel Mac) on x86-64 or arm64 for the CPU backend
+- CMake 3.24+ and a C++17 compiler (Xcode command line tools on macOS, GCC 9+ or Clang 10+ on Linux)
 - Python 3 with NumPy, only for the scripts in `scripts/`
 
 ## Build
@@ -61,6 +67,11 @@ This fetches nlohmann/json and the pinned llama.cpp release (v1.1.0). llama.cpp 
 
 - `-DLB_LLAMA_DIR=/path/to/llama.cpp` uses an existing checkout instead of fetching one.
 - `-DLB_BUILD_TOOLS=OFF` builds only the engine library (`lb-engine`) and its tests, with no llama.cpp at all.
+- `-DLB_METAL=OFF` leaves out the Metal backend on macOS.
+- `-DLB_BLAS=accelerate|openblas|builtin` picks the dense matrix multiply used by the CPU backend's prefill: Accelerate is the macOS default; the built-in kernel is the Linux default and needs nothing; `openblas` uses OpenBLAS (`libopenblas-dev`) and is faster for long prompts.
+- `-DLB_X86_AVX2=OFF` gives x86-64 CPUs without AVX2 and FMA (before 2013) the scalar kernels. arm64 always uses NEON.
+
+On Linux the same commands build the CPU backend; `rokaiko-lb-run` defaults to `--backend cpu` there and reports its kernels (for example `cpu avx2/builtin`). The CPU backend is checked against the float64 reference with NEON, AVX2 and scalar kernels (`scripts/test-families.sh`). It computes the same thing as the Metal backend but is much slower for long prompts.
 
 ## Use
 

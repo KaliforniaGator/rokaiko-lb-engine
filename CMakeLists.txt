@@ -1,10 +1,12 @@
-# Rokaiko LB Engine: LittleBit inference on Apple Silicon (CPU reference + Metal).
+# Rokaiko LB Engine: LittleBit inference. Metal on Apple Silicon; a portable CPU
+# backend on macOS and Linux (arm64 with NEON, x86-64 with AVX2+FMA, or scalar).
 #
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 #   ctest --test-dir build --output-on-failure
 #
-# The core library (lb-engine) needs only nlohmann/json and Apple system
-# frameworks. The tools (rokaiko-lb-run, rokaiko-lb-convert) and the ggml cross-check test also
+# The core library (lb-engine) needs only nlohmann/json, plus Apple system
+# frameworks on macOS. On Linux, LB_BLAS=openblas uses OpenBLAS for prefill;
+# the default (builtin) needs nothing. The tools (rokaiko-lb-run, rokaiko-lb-convert) and the ggml cross-check test also
 # need llama.cpp/ggml: set LB_LLAMA_DIR to a checkout, or let CMake fetch the
 # pinned release. Turn them off with -DLB_BUILD_TOOLS=OFF.
 cmake_minimum_required(VERSION 3.24)
@@ -12,10 +14,20 @@ cmake_minimum_required(VERSION 3.24)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target architecture")
 
-project(rokaiko_lb_engine VERSION 0.1.0 LANGUAGES C CXX OBJC OBJCXX)
+project(rokaiko_lb_engine VERSION 0.1.0 LANGUAGES C CXX)
 
-if(NOT APPLE)
-  message(FATAL_ERROR "The LB Engine needs macOS on Apple Silicon (Metal, Accelerate).")
+if(APPLE)
+  option(LB_METAL "Build the Metal backend" ON)
+  set(LB_BLAS "accelerate" CACHE STRING "Dense GEMM for the CPU backend: accelerate, openblas or builtin")
+else()
+  set(LB_METAL OFF)
+  set(LB_BLAS "builtin" CACHE STRING "Dense GEMM for the CPU backend: openblas or builtin")
+endif()
+# x86-64: AVX2+FMA kernels (Haswell, 2013, and later). OFF gives the scalar kernels.
+option(LB_X86_AVX2 "Use AVX2 and FMA on x86-64" ON)
+option(LB_SIMD_SCALAR "Use the scalar CPU kernels even where SIMD is available (testing)" OFF)
+if(LB_METAL)
+  enable_language(OBJC OBJCXX)
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -33,8 +45,8 @@ include(FetchContent)
 # --- llama.cpp (tools only) ---
 if(LB_BUILD_TOOLS)
   set(BUILD_SHARED_LIBS        OFF CACHE BOOL "" FORCE)
-  set(GGML_METAL               ON  CACHE BOOL "" FORCE)
-  set(GGML_METAL_EMBED_LIBRARY ON  CACHE BOOL "" FORCE)
+  set(GGML_METAL               ${LB_METAL} CACHE BOOL "" FORCE)
+  set(GGML_METAL_EMBED_LIBRARY ${LB_METAL} CACHE BOOL "" FORCE)
   set(GGML_NATIVE              OFF CACHE BOOL "" FORCE)
   set(GGML_BLAS                OFF CACHE BOOL "" FORCE)
   set(GGML_OPENMP              OFF CACHE BOOL "" FORCE)
@@ -71,22 +83,59 @@ if(NOT TARGET vendor::nlohmann)
 endif()
 
 # --- the engine ---
-# The Metal kernels are compiled at load time from source embedded in the
-# library, so the build needs no Metal toolchain and ships no loose .metal files.
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/lb_kernels.metal" LB_METAL_SRC)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/lb_kernels_tensor.metal" LB_METAL_TENSOR_SRC)
-configure_file(src/lb_metal_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/lb_gen/lb_metal_source.h" @ONLY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-             src/lb_kernels.metal src/lb_kernels_tensor.metal)
-
+find_package(Threads REQUIRED)
 add_library(lb-engine STATIC
-  src/lb_safetensors.cpp src/lb_gguf.cpp src/lb_kernels.cpp src/lb_quant.cpp
-  src/lb_model.cpp src/lb_metal.mm)
-target_include_directories(lb-engine PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/lb_gen")
+  src/lb_safetensors.cpp src/lb_gguf.cpp src/lb_kernels.cpp src/lb_quant.cpp src/lb_model.cpp)
+target_include_directories(lb-engine PUBLIC src)
 target_compile_options(lb-engine PRIVATE -O3)
-set_source_files_properties(src/lb_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
-target_link_libraries(lb-engine PUBLIC vendor::nlohmann
-  "-framework Accelerate" "-framework Metal" "-framework Foundation")
+target_link_libraries(lb-engine PUBLIC vendor::nlohmann Threads::Threads)
+# The target CPU: on macOS the architecture being built for, not the host's.
+set(LB_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+  set(LB_TARGET_ARCH "${CMAKE_OSX_ARCHITECTURES}")
+endif()
+if(LB_TARGET_ARCH MATCHES ";")
+  message(FATAL_ERROR "Build one architecture at a time (CMAKE_OSX_ARCHITECTURES=${LB_TARGET_ARCH})")
+endif()
+if(LB_TARGET_ARCH MATCHES "x86_64|AMD64|amd64" AND LB_X86_AVX2 AND NOT LB_SIMD_SCALAR)
+  target_compile_options(lb-engine PRIVATE -mavx2 -mfma)
+endif()
+if(LB_SIMD_SCALAR)
+  target_compile_definitions(lb-engine PRIVATE LB_SIMD_SCALAR=1)
+endif()
+
+if(LB_BLAS STREQUAL "accelerate")
+  if(NOT APPLE)
+    message(FATAL_ERROR "LB_BLAS=accelerate needs macOS")
+  endif()
+  target_link_libraries(lb-engine PUBLIC "-framework Accelerate")
+elseif(LB_BLAS STREQUAL "openblas")
+  set(BLA_VENDOR OpenBLAS)
+  find_package(BLAS REQUIRED)
+  find_path(LB_CBLAS_INCLUDE cblas.h PATH_SUFFIXES openblas REQUIRED)
+  target_include_directories(lb-engine PRIVATE "${LB_CBLAS_INCLUDE}")
+  target_compile_definitions(lb-engine PRIVATE LB_BLAS_CBLAS=1)
+  target_link_libraries(lb-engine PUBLIC BLAS::BLAS)
+elseif(LB_BLAS STREQUAL "builtin")
+  target_compile_definitions(lb-engine PRIVATE LB_BLAS_BUILTIN=1)
+else()
+  message(FATAL_ERROR "LB_BLAS must be accelerate, openblas or builtin")
+endif()
+
+if(LB_METAL)
+  # The Metal kernels are compiled at load time from source embedded in the
+  # library, so the build needs no Metal toolchain and ships no loose .metal files.
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/lb_kernels.metal" LB_METAL_SRC)
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/lb_kernels_tensor.metal" LB_METAL_TENSOR_SRC)
+  configure_file(src/lb_metal_source.h.in "${CMAKE_CURRENT_BINARY_DIR}/lb_gen/lb_metal_source.h" @ONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               src/lb_kernels.metal src/lb_kernels_tensor.metal)
+  target_sources(lb-engine PRIVATE src/lb_metal.mm)
+  target_include_directories(lb-engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/lb_gen")
+  set_source_files_properties(src/lb_metal.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+  target_compile_definitions(lb-engine PUBLIC LB_HAVE_METAL=1)
+  target_link_libraries(lb-engine PUBLIC "-framework Metal" "-framework Foundation")
+endif()
 
 if(LB_BUILD_TOOLS)
   add_executable(rokaiko-lb-run tools/lb_run.cpp)
@@ -106,9 +155,11 @@ if(LB_BUILD_TESTS)
   target_link_libraries(lb-kernels-test PRIVATE lb-engine)
   add_test(NAME lb_kernels COMMAND lb-kernels-test)
 
-  add_executable(lb-metal-test tests/lb_metal_test.cpp)
-  target_link_libraries(lb-metal-test PRIVATE lb-engine)
-  add_test(NAME lb_metal_kernels COMMAND lb-metal-test)
+  if(LB_METAL)
+    add_executable(lb-metal-test tests/lb_metal_test.cpp)
+    target_link_libraries(lb-metal-test PRIVATE lb-engine)
+    add_test(NAME lb_metal_kernels COMMAND lb-metal-test)
+  endif()
 
   if(LB_BUILD_TOOLS)
     add_executable(lb-quant-test tests/lb_quant_test.cpp)

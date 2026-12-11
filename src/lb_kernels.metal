@@ -45,6 +45,7 @@ struct RopeArgs {
     uint  stride;  // floats between token rows
     uint  pos0;
     float eps;
+    uint  norm;  // 1: per-head RMSNorm with Wt before RoPE (qwen3); 0: RoPE only
 };
 
 struct AttnArgs {
@@ -654,56 +655,72 @@ kernel void lb_rms(device const float * X [[buffer(0)]], device const float * Wt
     for (uint i = tid; i < a.d; i += ntg) y[i] = x[i] * inv * Wt[i];
 }
 
-// Per-head RMSNorm then rotate-half RoPE, in place; head_dim 128, one simdgroup per (token, head).
-kernel void lb_qk_norm_rope(device float * X [[buffer(0)]], device const float * Wt [[buffer(1)]],
-                            device const float * cs [[buffer(2)]], device const float * sn [[buffer(3)]],
-                            constant RopeArgs & a [[buffer(4)]], uint gid [[threadgroup_position_in_grid]],
-                            ushort sg [[simdgroup_index_in_threadgroup]],
-                            ushort nsg [[simdgroups_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    const uint idx = gid * nsg + sg;
+// Per-head RMSNorm (when a.norm) then rotate-half RoPE, in place; one simdgroup per
+// (token, head). HD is the head dimension (64 or 128): each lane holds HD/32 values,
+// at lane + 32*j, and pairs value j with value j + HD/64 (offset HD/2).
+template <uint HD>
+inline void qk_norm_rope(device float * X, device const float * Wt, device const float * cs, device const float * sn,
+                         constant RopeArgs & a, uint gid, ushort sg, ushort nsg, ushort lane) {
+    constexpr uint NV = HD / 32, HALF = HD / 2;
+    const uint     idx = gid * nsg + sg;
     if (idx >= a.n * a.heads) return;
     const uint     i = idx / a.heads, hh = idx % a.heads;
-    device float * x  = X + (ulong) i * a.stride + hh * 128;
-    float          e0 = x[lane], e1 = x[lane + 32], e2 = x[lane + 64], e3 = x[lane + 96];
-    const float    ss  = simd_sum(e0 * e0 + e1 * e1 + e2 * e2 + e3 * e3);
-    const float    inv = 1.0f / sqrt(ss / 128 + a.eps);
-    e0 = e0 * inv * Wt[lane];
-    e1 = e1 * inv * Wt[lane + 32];
-    e2 = e2 * inv * Wt[lane + 64];
-    e3 = e3 * inv * Wt[lane + 96];
-    device const float * c = cs + (ulong) (a.pos0 + i) * 64;
-    device const float * s = sn + (ulong) (a.pos0 + i) * 64;
-    x[lane]                = e0 * c[lane] - e2 * s[lane];
-    x[lane + 64]           = e2 * c[lane] + e0 * s[lane];
-    x[lane + 32]           = e1 * c[lane + 32] - e3 * s[lane + 32];
-    x[lane + 96]           = e3 * c[lane + 32] + e1 * s[lane + 32];
+    device float * x = X + (ulong) i * a.stride + hh * HD;
+    float          e[NV];
+    for (uint j = 0; j < NV; j++) e[j] = x[lane + 32 * j];
+    if (a.norm) {
+        float ss = 0;
+        for (uint j = 0; j < NV; j++) ss += e[j] * e[j];
+        const float inv = 1.0f / sqrt(simd_sum(ss) / HD + a.eps);
+        for (uint j = 0; j < NV; j++) e[j] = e[j] * inv * Wt[lane + 32 * j];
+    }
+    device const float * c = cs + (ulong) (a.pos0 + i) * HALF;
+    device const float * s = sn + (ulong) (a.pos0 + i) * HALF;
+    for (uint j = 0; j < NV / 2; j++) {
+        const uint  f = lane + 32 * j;  // frequency index, < HALF
+        const float x1 = e[j], x2 = e[j + NV / 2];
+        x[f]        = x1 * c[f] - x2 * s[f];
+        x[f + HALF] = x2 * c[f] + x1 * s[f];
+    }
 }
 
-// Causal grouped-query attention, head_dim 128. One threadgroup of ATT_SG
+#define QK_ROPE_KERNEL(HD)                                                                                      \
+    kernel void lb_qk_norm_rope_##HD(device float * X [[buffer(0)]], device const float * Wt [[buffer(1)]],     \
+                                     device const float * cs [[buffer(2)]], device const float * sn [[buffer(3)]], \
+                                     constant RopeArgs & a [[buffer(4)]], uint gid [[threadgroup_position_in_grid]], \
+                                     ushort sg [[simdgroup_index_in_threadgroup]],                              \
+                                     ushort nsg [[simdgroups_per_threadgroup]],                                 \
+                                     ushort lane [[thread_index_in_simdgroup]]) {                               \
+        qk_norm_rope<HD>(X, Wt, cs, sn, a, gid, sg, nsg, lane);                                                 \
+    }
+QK_ROPE_KERNEL(64)
+QK_ROPE_KERNEL(128)
+
+// Causal grouped-query attention for decode. One threadgroup of ATT_SG
 // simdgroups per (token, head); each simdgroup takes every ATT_SG-th key with
-// an online softmax, then the partial results are merged.
+// an online softmax, then the partial results are merged. Each lane holds
+// HD/32 consecutive values of the head (a float2 or float4).
 #define ATT_SG 8u
 
-kernel void lb_attn(device const float * Q [[buffer(0)]], device const float * Kc [[buffer(1)]],
-                    device const float * Vc [[buffer(2)]], device float * O [[buffer(3)]],
-                    constant AttnArgs & a [[buffer(4)]], uint gid [[threadgroup_position_in_grid]],
-                    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float  sm[ATT_SG], sl[ATT_SG];
-    threadgroup float4 sacc[ATT_SG][32];
-    const uint         i = gid / a.H, hh = gid % a.H, kvh = hh / (a.H / a.Hk), len = a.pos0 + i + 1;
-    const float4       q = ((device const float4 *) (Q + (ulong) i * a.q_stride + hh * 128))[lane];
-    float              m = -INFINITY, l = 0;
-    float4             acc = 0;
+template <uint HD>
+inline void attn(device const float * Q, device const float * Kc, device const float * Vc, device float * O,
+                 constant AttnArgs & a, uint gid, ushort sg, ushort lane, threadgroup float * sm, threadgroup float * sl,
+                 threadgroup vec<float, HD / 32> (*sacc)[32]) {
+    typedef vec<float, HD / 32> V;
+    const uint i = gid / a.H, hh = gid % a.H, kvh = hh / (a.H / a.Hk), len = a.pos0 + i + 1;
+    const V    q = ((device const V *) (Q + (ulong) i * a.q_stride + hh * HD))[lane];
+    float      m = -INFINITY, l = 0;
+    V          acc = 0;
     for (uint j = sg; j < len; j += ATT_SG) {
-        const ulong  off = (ulong) j * a.kv_dim + kvh * 128;
-        const float4 k   = ((device const float4 *) (Kc + off))[lane];
-        const float  s   = simd_sum(dot(q, k)) * a.scale;
-        const float  mn  = max(m, s);
-        const float  cr  = exp(m - mn);
-        const float  p   = exp(s - mn);
-        l                = l * cr + p;
-        acc              = acc * cr + p * ((device const float4 *) (Vc + off))[lane];
-        m                = mn;
+        const ulong off = (ulong) j * a.kv_dim + kvh * HD;
+        const V     k   = ((device const V *) (Kc + off))[lane];
+        const float s   = simd_sum(dot(q, k)) * a.scale;
+        const float mn  = max(m, s);
+        const float cr  = exp(m - mn);
+        const float p   = exp(s - mn);
+        l               = l * cr + p;
+        acc             = acc * cr + p * ((device const V *) (Vc + off))[lane];
+        m               = mn;
     }
     if (lane == 0) {
         sm[sg] = m;
@@ -714,49 +731,62 @@ kernel void lb_attn(device const float * Q [[buffer(0)]], device const float * K
     if (sg == 0) {
         float M = -INFINITY;
         for (uint g = 0; g < ATT_SG; g++) M = max(M, sm[g]);
-        float  L = 0;
-        float4 o = 0;
+        float L = 0;
+        V     o = 0;
         for (uint g = 0; g < ATT_SG; g++) {
             const float f = sl[g] > 0 ? exp(sm[g] - M) : 0;
             L += sl[g] * f;
             o += sacc[g][lane] * f;
         }
-        ((device float4 *) (O + (ulong) i * a.q_stride + hh * 128))[lane] = o / L;
+        ((device V *) (O + (ulong) i * a.q_stride + hh * HD))[lane] = o / L;
     }
 }
 
+#define ATTN_KERNEL(HD)                                                                                         \
+    kernel void lb_attn_##HD(device const float * Q [[buffer(0)]], device const float * Kc [[buffer(1)]],       \
+                             device const float * Vc [[buffer(2)]], device float * O [[buffer(3)]],             \
+                             constant AttnArgs & a [[buffer(4)]], uint gid [[threadgroup_position_in_grid]],    \
+                             ushort sg [[simdgroup_index_in_threadgroup]],                                      \
+                             ushort lane [[thread_index_in_simdgroup]]) {                                       \
+        threadgroup float               sm[ATT_SG], sl[ATT_SG];                                                \
+        threadgroup vec<float, HD / 32> sacc[ATT_SG][32];                                                      \
+        attn<HD>(Q, Kc, Vc, O, a, gid, sg, lane, sm, sl, sacc);                                                 \
+    }
+ATTN_KERNEL(64)
+ATTN_KERNEL(128)
+
 // Prefill attention (n >= 16 tokens): flash-style with float32
 // simdgroup_matrix. Each simdgroup owns 8 queries of one head and walks the
-// keys in blocks of 8 up to the causal limit: S = Q K^T (16 8x8 products over
-// head_dim 128), online softmax per query row, O = diag(corr) O + P V. Rows of
-// Q past n are computed but not stored (Q and O buffers have 8 spare rows).
+// keys in blocks of 8 up to the causal limit: S = Q K^T (HD/8 8x8 products over
+// the head dimension), online softmax per query row, O = diag(corr) O + P V.
+// Rows of Q past n are computed but not stored (Q and O buffers have 8 spare rows).
 #define FA_SG 4u
 
-kernel void lb_attn_prefill(device const float * Q [[buffer(0)]], device const float * Kc [[buffer(1)]],
-                            device const float * Vc [[buffer(2)]], device float * O [[buffer(3)]],
-                            constant AttnArgs & a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
-                            ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float Ssh[FA_SG][64], Dsh[FA_SG][64], Osh[FA_SG][8 * 128];
-    const uint        qb = tg.x * FA_SG + sg, hh = tg.y, kvh = hh / (a.H / a.Hk);
+template <uint HD>
+inline void attn_prefill(device const float * Q, device const float * Kc, device const float * Vc, device float * O,
+                         constant AttnArgs & a, uint2 tg, ushort sg, ushort lane, threadgroup float (*Ssh)[64],
+                         threadgroup float (*Dsh)[64], threadgroup float (*Osh)[8 * HD]) {
+    constexpr uint NB  = HD / 8;
+    const uint     qb = tg.x * FA_SG + sg, hh = tg.y, kvh = hh / (a.H / a.Hk);
     if (qb * 8 >= a.n) return;
-    const uint            q0 = qb * 8;
-    threadgroup float *   S = Ssh[sg], *Dm = Dsh[sg], *Os = Osh[sg];
-    device const float *  Qp = Q + (ulong) q0 * a.q_stride + hh * 128;
-    device const float *  Kp = Kc + kvh * 128;
-    device const float *  Vp = Vc + kvh * 128;
-    simdgroup_float8x8    qf[16], of[16], s, p, d, kf, vf;
-    for (uint j = 0; j < 16; j++) {
+    const uint           q0 = qb * 8;
+    threadgroup float *  S = Ssh[sg], *Dm = Dsh[sg], *Os = Osh[sg];
+    device const float * Qp = Q + (ulong) q0 * a.q_stride + hh * HD;
+    device const float * Kp = Kc + kvh * HD;
+    device const float * Vp = Vc + kvh * HD;
+    simdgroup_float8x8   qf[NB], of[NB], s, p, d, kf, vf;
+    for (uint j = 0; j < NB; j++) {
         simdgroup_load(qf[j], Qp + 8 * j, a.q_stride);
         of[j] = simdgroup_float8x8(0);
     }
     for (uint i = lane; i < 64; i += 32) Dm[i] = 0;
     const uint r = lane / 4, c0 = (lane % 4) * 2;  // this lane's row and two columns of an 8x8 block
     float      m_r = -INFINITY, l_r = 0;
-    const uint qpos_r = a.pos0 + q0 + r;            // absolute position of this lane's query row
+    const uint qpos_r = a.pos0 + q0 + r;                // absolute position of this lane's query row
     const uint last   = a.pos0 + min(q0 + 7, a.n - 1);  // last key any row of the block may see
     for (uint k0 = 0; k0 <= last; k0 += 8) {
         s = simdgroup_float8x8(0);
-        for (uint j = 0; j < 16; j++) {
+        for (uint j = 0; j < NB; j++) {
             simdgroup_load(kf, Kp + (ulong) k0 * a.kv_dim + 8 * j, a.kv_dim, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(s, qf[j], kf, s);
         }
@@ -774,15 +804,15 @@ kernel void lb_attn_prefill(device const float * Q [[buffer(0)]], device const f
         float       ps = p0 + p1;
         ps += simd_shuffle_xor(ps, 1);
         ps += simd_shuffle_xor(ps, 2);
-        l_r = l_r * corr + ps;
-        m_r = m_new;
+        l_r               = l_r * corr + ps;
+        m_r               = m_new;
         S[r * 8 + c0]     = p0;
         S[r * 8 + c0 + 1] = p1;
         if (c0 == 0) Dm[r * 8 + r] = corr;
         simdgroup_barrier(mem_flags::mem_threadgroup);
         simdgroup_load(p, S, 8);
         simdgroup_load(d, Dm, 8);
-        for (uint j = 0; j < 16; j++) {
+        for (uint j = 0; j < NB; j++) {
             simdgroup_load(vf, Vp + (ulong) k0 * a.kv_dim + 8 * j, a.kv_dim);
             simdgroup_multiply(of[j], d, of[j]);
             simdgroup_multiply_accumulate(of[j], p, vf, of[j]);
@@ -792,17 +822,36 @@ kernel void lb_attn_prefill(device const float * Q [[buffer(0)]], device const f
     if (c0 == 0) Dm[r * 8 + r] = 1.0f / l_r;
     simdgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_load(d, Dm, 8);
-    for (uint j = 0; j < 16; j++) {
+    for (uint j = 0; j < NB; j++) {
         simdgroup_multiply(of[j], d, of[j]);
-        simdgroup_store(of[j], Os + 8 * j, 128);
+        simdgroup_store(of[j], Os + 8 * j, HD);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = lane; e < 8 * 32; e += 32) {  // 8 rows x 32 float4
-        const uint row = e / 32, c4 = e % 32;
+    for (uint e = lane; e < 8 * (HD / 4); e += 32) {  // 8 rows x HD/4 float4
+        const uint row = e / (HD / 4), c4 = e % (HD / 4);
         if (q0 + row < a.n)
-            ((device float4 *) (O + (ulong) (q0 + row) * a.q_stride + hh * 128))[c4] =
-                ((threadgroup float4 *) (Os + row * 128))[c4];
+            ((device float4 *) (O + (ulong) (q0 + row) * a.q_stride + hh * HD))[c4] =
+                ((threadgroup float4 *) (Os + row * HD))[c4];
     }
+}
+
+#define ATTN_PREFILL_KERNEL(HD)                                                                                 \
+    kernel void lb_attn_prefill_##HD(device const float * Q [[buffer(0)]], device const float * Kc [[buffer(1)]], \
+                                     device const float * Vc [[buffer(2)]], device float * O [[buffer(3)]],     \
+                                     constant AttnArgs & a [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]], \
+                                     ushort sg [[simdgroup_index_in_threadgroup]],                              \
+                                     ushort lane [[thread_index_in_simdgroup]]) {                               \
+        threadgroup float Ssh[FA_SG][64], Dsh[FA_SG][64], Osh[FA_SG][8 * HD];                                  \
+        attn_prefill<HD>(Q, Kc, Vc, O, a, tg, sg, lane, Ssh, Dsh, Osh);                                         \
+    }
+ATTN_PREFILL_KERNEL(64)
+ATTN_PREFILL_KERNEL(128)
+
+// X[t, j] += B[j] (the q, k and v biases of qwen2). a = (d, stride). Grid: n * d threads.
+kernel void lb_bias(device float * X [[buffer(0)]], device const float * B [[buffer(1)]],
+                    constant uint2 & a [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    const uint t = gid / a.x, j = gid % a.x;
+    X[(ulong) t * a.y + j] += B[j];
 }
 
 // G = G * sigmoid(G) * U, elementwise.

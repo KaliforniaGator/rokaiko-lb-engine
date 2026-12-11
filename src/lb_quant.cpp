@@ -2,8 +2,6 @@
 // Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
 #include "lb_quant.hpp"
 
-#include <Accelerate/Accelerate.h>
-
 #include <algorithm>
 #include <cctype>
 #include <stdexcept>
@@ -130,7 +128,7 @@ void qmat_matmul(ThreadPool & pool, const float * A, int n, const QMat & W, floa
         bf16_matmul(pool, A, n, reinterpret_cast<const uint16_t *>(W.data), M, K, out);
         return;
     }
-    // Rows are dequantized in blocks of kBlk and multiplied with BLAS.
+    // Rows are dequantized in blocks of kBlk and multiplied with gemm_nt.
     constexpr int kBlk    = 64;
     const int     nblocks = (M + kBlk - 1) / kBlk;
     pool.parallel_for(nblocks, [&](int64_t b, int64_t e) {
@@ -138,10 +136,7 @@ void qmat_matmul(ThreadPool & pool, const float * A, int n, const QMat & W, floa
         for (int64_t bi = b; bi < e; bi++) {
             const int m0 = static_cast<int>(bi) * kBlk, rows = std::min(kBlk, M - m0);
             for (int r = 0; r < rows; r++) dequant_row(W, m0 + r, blk.data() + static_cast<size_t>(r) * K);
-            if (n == 1) cblas_sgemv(CblasRowMajor, CblasNoTrans, rows, K, 1.f, blk.data(), K, A, 1, 0.f, out + m0, 1);
-            else
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, rows, K, 1.f, A, K, blk.data(), K, 0.f,
-                            out + m0, M);
+            gemm_nt(n, rows, K, A, K, blk.data(), out + m0, M);
         }
     });
 }

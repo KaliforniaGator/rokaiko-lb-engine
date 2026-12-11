@@ -172,6 +172,7 @@ bool Gguf::open(const std::string & path, std::string & err) {
             size_t es = 0;
             WType  qt = WType::BF16;
             if (in.type == GGML_TYPE_F32_ID) t.dtype = "F32", es = 4;
+            else if (in.type == GGML_TYPE_F16_ID) t.dtype = "F16", es = 2;
             else if (in.type == GGML_TYPE_I32_ID) t.dtype = "I32", es = 4;
             else if (in.type == GGML_TYPE_BF16_ID) t.dtype = "BF16", es = 2;
             else if (in.type == GGML_TYPE_Q8_0_ID) qt = WType::Q8_0;
@@ -358,18 +359,19 @@ bool GgufWriter::write(const std::string & path, std::string & err) const {
 std::vector<uint8_t> vocab_gguf_bytes(const Gguf & m) {
     if (m.str("general.architecture") != "littlebit") throw std::runtime_error("not a LittleBit GGUF");
     const std::string base = m.str("littlebit.base_architecture");
-    if (base != "qwen3") throw std::runtime_error("unsupported base architecture " + base);
+    if (base != "qwen3" && base != "llama" && base != "qwen2")
+        throw std::runtime_error("unsupported base architecture " + base);
     GgufWriter w;
-    w.str("general.architecture", "qwen3");
+    w.str("general.architecture", base);
     w.str("general.type", "vocab");
     w.str("general.name", (m.kv("general.name") ? m.str("general.name") : std::string("littlebit")) + " tokenizer");
     w.u32("general.alignment", 32);
     for (const char * k : {"block_count", "context_length", "embedding_length", "feed_forward_length",
                            "attention.head_count", "attention.head_count_kv", "attention.key_length",
                            "attention.value_length"})
-        w.u32(std::string("qwen3.") + k, m.u32(std::string("littlebit.") + k));
-    w.f32("qwen3.rope.freq_base", m.f32("littlebit.rope.freq_base"));
-    w.f32("qwen3.attention.layer_norm_rms_epsilon", m.f32("littlebit.attention.layer_norm_rms_epsilon"));
+        w.u32(base + "." + k, m.u32(std::string("littlebit.") + k));
+    w.f32(base + ".rope.freq_base", m.f32("littlebit.rope.freq_base"));
+    w.f32(base + ".attention.layer_norm_rms_epsilon", m.f32("littlebit.attention.layer_norm_rms_epsilon"));
     bool has_tokens = false;
     for (const GgufKV & kv : m.kvs())
         if (kv.key.rfind("tokenizer.", 0) == 0) {
@@ -386,7 +388,13 @@ std::string default_cache_dir() {
         const struct passwd * pw = getpwuid(getuid());
         home = pw != nullptr && pw->pw_dir != nullptr ? pw->pw_dir : nullptr;
     }
+#if defined(__APPLE__)
     return std::string(home ? home : "/tmp") + "/Library/Caches/rokaiko/littlebit";
+#else
+    const char * xdg = getenv("XDG_CACHE_HOME");
+    if (xdg != nullptr && xdg[0] == '/') return std::string(xdg) + "/rokaiko/littlebit";
+    return std::string(home ? home : "/tmp") + "/.cache/rokaiko/littlebit";
+#endif
 }
 
 bool gguf_architecture(const std::string & path, std::string & arch, std::string & err) {

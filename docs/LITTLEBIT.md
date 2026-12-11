@@ -277,3 +277,19 @@ For comparison, Qwen3-8B Q4_K_M from llama.cpp is about 5.0 GB, but its quality 
 - **No importance matrix.** The quantizers are ggml's plain ones. An imatrix (as llama-quantize uses) might narrow the Q4_K lm_head's gap; it was not tried.
 - **Only the M5 was measured.** The kernels are plain Metal, with the tensor kernels gated as on the tensor path, but speed on M1–M4 is unmeasured.
 - **One run per perplexity figure.** The engine is deterministic, so repeats would give the same number.
+
+## LittleBit-2 (checked 2026-12-10)
+- **Source:** arXiv:2603.00042, "LittleBit-2: Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via Latent Geometry Alignment" (ICML 2026). No checkpoints are released with it.
+- **What changes:** only initialization. One r×r orthogonal rotation of the latent space (Joint-ITQ) is folded into the factors before binarization, so ŨṼᵀ is unchanged and nothing extra is stored. Training then proceeds as in LittleBit.
+- **For this engine:** nothing new to run, because the inference computation and tensors are the same. A LittleBit-2 export may store its scale vectors as FP16 or FP32 and with non-negative values. Both are handled: format version 3 reads F16/F32 vectors, and the engine always uses the stored signs. The synthetic variant `qwen3-lb2-f16` in `scripts/test-families.sh` covers this case.
+
+## More base architectures (2026-12-10)
+- **Families:** `qwen3`, `llama` (no q/k norms, optional Llama 3 RoPE scaling) and `qwen2` (q/k/v biases), with tied or untied embeddings (format version 3).
+- **Metal:** the RoPE and attention kernels are templated on head size (64 and 128), and hidden sizes need only be multiples of 64. Quantized embeddings fall back to Q8_0 when the hidden size is not a multiple of 256.
+- **Checks:** `scripts/make_synthetic.py` writes random checkpoints for any family, and `scripts/test-families.sh` compares the CPU and Metal backends with the float64 reference (`scripts/ref_forward.py`). It covers 10 variants, including the shapes of Qwen2.5-0.5B, SmolLM2-360M and Qwen3-0.6B. The float32 paths agree to about 1e-5 of the logit standard deviation and tensor-unit prefill to about 2e-3, with every greedy token identical.
+- **Limits:** these are arithmetic checks. A family counts as fully verified once a trained checkpoint of it matches its base model's behaviour.
+
+## Portable CPU backend (2026-12-10)
+- **What:** the CPU backend builds on Linux and Intel Macs as well as Apple Silicon. Its SIMD is NEON on arm64, AVX2+FMA on x86-64, or scalar; its prefill matrix multiply is Accelerate, OpenBLAS or a built-in kernel (`LB_BLAS`). `rokaiko-lb-run` reports which (`cpu avx2/builtin`).
+- **Checked:** the 10 synthetic variants of `scripts/test-families.sh` pass on four builds made on an M5: NEON + Accelerate, NEON + built-in, scalar + built-in, and x86-64 AVX2 + built-in under Rosetta.
+- **Not yet checked:** a native Linux build, and CPU speed.

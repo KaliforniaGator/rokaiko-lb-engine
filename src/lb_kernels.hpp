@@ -39,6 +39,14 @@ inline float bf16_to_f32(uint16_t v) {
     return f;
 }
 
+// C[i*ldc + r] = sum_k A[i*lda + k] * B[r*K + k] for i < n, r < rows (B row-major, rows x K).
+// Accelerate on Apple, CBLAS with LB_BLAS_CBLAS (OpenBLAS), else a built-in kernel.
+void gemm_nt(int n, int rows, int K, const float * A, int lda, const float * B, float * C, int ldc);
+
+// What this build uses: "neon", "avx2" or "scalar"; "accelerate", "cblas" or "builtin".
+const char * simd_name();
+const char * gemm_name();
+
 // out[i*M + m] = sum_k A[i*kpad + k] * S(m, k), for i < n, m < M.
 // S is M rows of `words` packed words; kpad = 32 * words.
 void binary_matmul(ThreadPool & pool, const float * A, int n, const uint32_t * S, int M, int words, float * out);

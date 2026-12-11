@@ -32,6 +32,7 @@ struct NormArgs {
 struct RopeArgs {
     uint32_t n, heads, stride, pos0;
     float    eps;
+    uint32_t norm;
 };
 struct AttnArgs {
     uint32_t n, pos0, H, Hk, q_stride, kv_dim;
@@ -233,7 +234,7 @@ struct Ctx {
     void wmat(id<MTLComputeCommandEncoder> e, WType t, const Buf & W, const Buf & X, const Buf & Y,
               const BinArgs & a) const {
         if (t == WType::BF16) return bf16(e, W, X, Y, a);
-        if (a.K % 512) throw std::runtime_error("quantized matrices need K % 512 == 0");
+        if (a.K % wtype_block(t) || a.K % 32) throw std::runtime_error("quantized matrix rows do not fit the block size");
         const bool     tiled = a.n >= static_cast<uint32_t>(MetalKernels::kTiledMinTokens);
         const uint32_t nt    = a.n == 1 ? 1 : 4;
         const std::string q  = qname(t);
@@ -287,6 +288,7 @@ struct Ctx {
 
 struct GLayer {
     size_t attn_norm = 0, ffn_norm = 0, q_norm = 0, k_norm = 0;  // bytes into params
+    size_t q_bias = 0, k_bias = 0, v_bias = 0;                 // bytes into params (qwen2)
     Lin    q, k, v, o, gate, up, down;
 };
 
@@ -354,14 +356,24 @@ struct MetalModel::Impl {
         Ctx::grid(e, rows, 1, 1, 256);
     }
 
+    void bias(id<MTLComputeCommandEncoder> e, const Buf & X, size_t b_off, uint32_t d, uint32_t stride,
+              uint32_t n) const {
+        [e setComputePipelineState:ctx.get("lb_bias")];
+        Ctx::set(e, 0, X);
+        Ctx::set(e, 1, Buf{params, b_off});
+        const uint32_t a[2] = {d, stride};
+        [e setBytes:a length:sizeof a atIndex:2];
+        [e dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(n) * d, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
     void qk_rope(id<MTLComputeCommandEncoder> e, const Buf & X, size_t w_off, uint32_t heads, uint32_t stride,
                  uint32_t n, uint32_t pos) const {
-        [e setComputePipelineState:ctx.get("lb_qk_norm_rope")];
+        [e setComputePipelineState:ctx.get("lb_qk_norm_rope_" + std::to_string(w->cfg.head_dim))];
         Ctx::set(e, 0, X);
         Ctx::set(e, 1, Buf{params, w_off});
         Ctx::set(e, 2, Buf{cosb});
         Ctx::set(e, 3, Buf{sinb});
-        const RopeArgs a{n, heads, stride, pos, w->cfg.rms_eps};
+        const RopeArgs a{n, heads, stride, pos, w->cfg.rms_eps, w->cfg.qk_norm ? 1u : 0u};
         [e setBytes:&a length:sizeof a atIndex:4];
         Ctx::grid(e, ceil_div(n * heads, 4), 1, 1, 128);
     }
@@ -376,8 +388,9 @@ std::unique_ptr<MetalModel> MetalModel::load(const std::string & model_path, int
         I.w = Weights::load(model_path, err);
         if (!I.w) return nullptr;
         const Config & c = I.w->cfg;
-        if (c.head_dim != 128) throw std::runtime_error("the Metal backend supports head_dim 128 only");
-        if (c.n_embd % 256) throw std::runtime_error("the Metal backend needs hidden_size % 256 == 0");
+        if (c.head_dim != 64 && c.head_dim != 128)
+            throw std::runtime_error("the Metal backend supports head_dim 64 and 128 only");
+        if (c.n_embd % 64 || c.n_ff % 32) throw std::runtime_error("the Metal backend needs hidden_size % 64 == 0");
 
         // The whole mapped file as one no-copy buffer; tensors are byte offsets into it.
         const auto * base = static_cast<const uint8_t *>(I.w->map_base());
@@ -432,8 +445,15 @@ std::unique_ptr<MetalModel> MetalModel::load(const std::string & model_path, int
             GLayer G;
             G.attn_norm = push(L.attn_norm);
             G.ffn_norm  = push(L.ffn_norm);
-            G.q_norm    = push(L.q_norm);
-            G.k_norm    = push(L.k_norm);
+            if (c.qk_norm) {  // without q/k norms the kernel ignores Wt; offset 0 stays a valid binding
+                G.q_norm = push(L.q_norm);
+                G.k_norm = push(L.k_norm);
+            }
+            if (c.qkv_bias) {
+                G.q_bias = push(L.q_bias);
+                G.k_bias = push(L.k_bias);
+                G.v_bias = push(L.v_bias);
+            }
             G.q         = glin(L.q);
             G.k         = glin(L.k);
             G.v         = glin(L.v);
@@ -511,11 +531,16 @@ void MetalModel::eval(const int32_t * tokens, int n, int pos, bool all_logits, s
           I.linear(e, L.q, xn, E, N, q, q_dim, false);
           I.linear(e, L.k, xn, E, N, kc_new, kv_dim, false);  // straight into the KV cache
           I.linear(e, L.v, xn, E, N, vc_new, kv_dim, false);
+          if (c.qkv_bias) {
+              I.bias(e, q, L.q_bias, q_dim, q_dim, N);
+              I.bias(e, kc_new, L.k_bias, kv_dim, kv_dim, N);
+              I.bias(e, vc_new, L.v_bias, kv_dim, kv_dim, N);
+          }
           I.qk_rope(e, q, L.q_norm, H, q_dim, N, P0);
           I.qk_rope(e, kc_new, L.k_norm, Hk, kv_dim, N, P0);
 
           const bool prefill_attn = N >= static_cast<uint32_t>(MetalKernels::kTiledMinTokens);
-          [e setComputePipelineState:I.ctx.get(prefill_attn ? "lb_attn_prefill" : "lb_attn")];
+          [e setComputePipelineState:I.ctx.get(std::string(prefill_attn ? "lb_attn_prefill_" : "lb_attn_") + std::to_string(D))];
           Ctx::set(e, 0, q);
           Ctx::set(e, 1, kc);
           Ctx::set(e, 2, vc);

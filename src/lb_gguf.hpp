@@ -27,8 +27,8 @@ enum GgufType : uint32_t {
     GGUF_BOOL, GGUF_STR, GGUF_ARR, GGUF_U64, GGUF_I64, GGUF_F64,
 };
 
-// ggml tensor types used by format version 1.
-constexpr uint32_t GGML_TYPE_F32_ID = 0, GGML_TYPE_I32_ID = 26, GGML_TYPE_BF16_ID = 30;
+// ggml tensor types for vectors and packed signs (F16 from format version 3).
+constexpr uint32_t GGML_TYPE_F32_ID = 0, GGML_TYPE_F16_ID = 1, GGML_TYPE_I32_ID = 26, GGML_TYPE_BF16_ID = 30;
 
 struct GgufKV {
     std::string     key;
@@ -56,7 +56,7 @@ class Gguf {
     float                       f32(const std::string & key) const;
     bool                        boolean(const std::string & key) const;
 
-    // Tensor shapes are row-major (GGUF ne reversed) and dtypes are "F32", "I32", "BF16",
+    // Tensor shapes are row-major (GGUF ne reversed) and dtypes are "F32", "F16", "I32", "BF16",
     // "Q8_0", "Q4_K" or "Q6_K",
     // so the same lookups work as for safetensors.
     const Tensor * find(const std::string & name) const;
@@ -112,7 +112,7 @@ class GgufWriter {
     std::vector<TensorEntry> tensors_;
 };
 
-// Vocab-only GGUF tagged `qwen3`, built from a LittleBit model's tokenizer.* keys
+// Vocab-only GGUF tagged with the model's base architecture (qwen3, llama, qwen2), built from a LittleBit model's tokenizer.* keys
 // and hyperparameters, so llama.cpp's tokenizer and chat-template code can load it
 // (llama.cpp refuses the `littlebit` architecture even for vocab-only loads).
 std::vector<uint8_t> vocab_gguf_bytes(const Gguf & model);
@@ -121,7 +121,8 @@ std::vector<uint8_t> vocab_gguf_bytes(const Gguf & model);
 // unless it is already there, and returns that path ("" and err on failure).
 std::string ensure_vocab_cache(const Gguf & model, const std::string & cache_dir, std::string & err);
 
-// ~/Library/Caches/rokaiko/littlebit. Uses $HOME, or the password database when
+// ~/Library/Caches/rokaiko/littlebit on macOS; elsewhere $XDG_CACHE_HOME/rokaiko/littlebit
+// or ~/.cache/rokaiko/littlebit. Uses $HOME, or the password database when
 // HOME is unset (for example when a host app starts it with a minimal environment).
 std::string default_cache_dir();
 

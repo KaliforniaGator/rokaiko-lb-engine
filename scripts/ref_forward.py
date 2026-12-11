@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
-"""Independent NumPy float64 forward pass of the LittleBit Qwen3 model (LB-1 oracle).
+"""Independent NumPy float64 forward pass of a LittleBit model (LB-1 oracle, LB-7 families).
 
-Written from the paper and the standard Qwen3 architecture, not from the C++
+Base architectures: qwen3 (per-head q/k RMSNorm), llama (no q/k norm, optional
+Llama 3 RoPE scaling) and qwen2 (llama plus q/k/v biases); tied embeddings
+use the embedding matrix as lm_head. Written from the paper and the standard
+Hugging Face definitions of these architectures, not from the C++
 engine or the SamsungLabs code. It runs the whole token sequence in a single
 teacher-forced pass, with no KV cache, so it also checks the engine's
 incremental decoding.
@@ -48,6 +51,8 @@ class LocalSafetensors:
         raw = self.raw(name)
         if t["dtype"] == "BF16":
             return (raw.view("<u2").astype(np.uint32) << 16).view(np.float32).astype(np.float64).reshape(t["shape"])
+        if t["dtype"] in ("F16", "F32"):
+            return raw.view("<f2" if t["dtype"] == "F16" else "<f4").astype(np.float64).reshape(t["shape"])
         return raw.view({"I32": "<i4", "I64": "<i8"}[t["dtype"]]).reshape(t["shape"])
 
     def bf16_rows(self, name: str, rows) -> np.ndarray:
@@ -72,13 +77,33 @@ def rms(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
     return x / np.sqrt((x * x).mean(axis=-1, keepdims=True) + eps) * w
 
 
+def rope_inv_freq(cfg: dict, D: int) -> np.ndarray:
+    """HF rotary inverse frequencies, with the Llama 3 scaling rule when configured."""
+    inv = 1.0 / cfg.get("rope_theta", 10000.0) ** (np.arange(0, D, 2) / D)
+    rs = cfg.get("rope_scaling")
+    if rs:
+        if rs.get("rope_type", rs.get("type")) != "llama3":
+            raise SystemExit(f"unsupported rope_scaling {rs}")
+        factor, lo, hi = rs["factor"], rs["low_freq_factor"], rs["high_freq_factor"]
+        orig = rs["original_max_position_embeddings"]
+        wl = 2 * np.pi / inv
+        smooth = (orig / wl - lo) / (hi - lo)
+        scaled = np.where(wl > orig / lo, inv / factor, inv)
+        mid = (wl >= orig / hi) & (wl <= orig / lo)
+        inv = np.where(mid, (1 - smooth) * inv / factor + smooth * inv, scaled)
+    return inv
+
+
 def forward(st: LocalSafetensors, cfg: dict, ids: list[int]) -> np.ndarray:
     n = len(ids)
-    E, H, Hk, D = cfg["hidden_size"], cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["head_dim"]
-    eps, theta = cfg["rms_norm_eps"], cfg["rope_theta"]
+    arch = cfg["model_type"]
+    E, H = cfg["hidden_size"], cfg["num_attention_heads"]
+    Hk = cfg.get("num_key_value_heads", H)
+    D = cfg.get("head_dim") or E // H
+    eps = cfg["rms_norm_eps"]
     h = st.bf16_rows("model.embed_tokens.weight", np.array(ids))
 
-    inv = 1.0 / theta ** (np.arange(0, D, 2) / D)
+    inv = rope_inv_freq(cfg, D)
     ang = np.arange(n)[:, None] * inv[None, :]
     cos, sin = np.cos(ang), np.sin(ang)
 
@@ -91,11 +116,18 @@ def forward(st: LocalSafetensors, cfg: dict, ids: list[int]) -> np.ndarray:
     for l in range(cfg["num_hidden_layers"]):
         p = f"model.layers.{l}."
         x = rms(h, st.array(p + "input_layernorm.weight"), eps)
-        q = linear(st, p + "self_attn.q_proj", x).reshape(n, H, D)
-        k = linear(st, p + "self_attn.k_proj", x).reshape(n, Hk, D)
-        v = linear(st, p + "self_attn.v_proj", x).reshape(n, Hk, D)
-        q = rope(rms(q, st.array(p + "self_attn.q_norm.weight"), eps))
-        k = rope(rms(k, st.array(p + "self_attn.k_norm.weight"), eps))
+        q = linear(st, p + "self_attn.q_proj", x)
+        k = linear(st, p + "self_attn.k_proj", x)
+        v = linear(st, p + "self_attn.v_proj", x)
+        if arch == "qwen2":
+            q = q + st.array(p + "self_attn.q_proj.bias")
+            k = k + st.array(p + "self_attn.k_proj.bias")
+            v = v + st.array(p + "self_attn.v_proj.bias")
+        q, k, v = q.reshape(n, H, D), k.reshape(n, Hk, D), v.reshape(n, Hk, D)
+        if arch == "qwen3":
+            q = rms(q, st.array(p + "self_attn.q_norm.weight"), eps)
+            k = rms(k, st.array(p + "self_attn.k_norm.weight"), eps)
+        q, k = rope(q), rope(k)
         k = np.repeat(k, H // Hk, axis=1)
         v = np.repeat(v, H // Hk, axis=1)
         sc = np.einsum("ihd,jhd->hij", q, k) / np.sqrt(D) + mask
@@ -114,7 +146,8 @@ def forward(st: LocalSafetensors, cfg: dict, ids: list[int]) -> np.ndarray:
     logits = np.empty((n, V))
     for a in range(0, V, 16384):
         b = min(V, a + 16384)
-        logits[:, a:b] = x @ st.bf16_rows("lm_head.weight", slice(a, b)).T
+        head = "model.embed_tokens.weight" if cfg.get("tie_word_embeddings") else "lm_head.weight"
+        logits[:, a:b] = x @ st.bf16_rows(head, slice(a, b)).T
     return logits
 
 
@@ -128,6 +161,8 @@ def main() -> None:
     ap.add_argument("model")
     ap.add_argument("dump")
     ap.add_argument("--save", help="write a golden fixture with the reference's top-16 and logsumexp")
+    ap.add_argument("--rel-tol", type=float, default=1e-3,
+                    help="max logit diff relative to the logit std (tensor-unit prefill needs ~2e-2)")
     args = ap.parse_args()
 
     model = Path(args.model)
@@ -167,7 +202,7 @@ def main() -> None:
     print(f"max |logsumexp diff|: {worst_lse:.3e}")
     print(f"greedy tokens identical to reference argmax: {greedy_ok}; smallest reference top-1 margin "
           f"{min(margins):.4g}")
-    ok = greedy_ok and worst_logit_rel < 1e-3 and worst_lse < 1e-2
+    ok = greedy_ok and worst_logit_rel < args.rel_tol and worst_lse < 10 * args.rel_tol
 
     if args.save:
         k = 16
