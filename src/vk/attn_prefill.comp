@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Causal attention for prefill (16 or more tokens); same contract as attn.comp.
+// A workgroup handles QB = 16 consecutive queries of one head, so each block of
+// KB keys and values is loaded into shared memory once for all 16. Four threads
+// share a query, each holding D / 4 of its dimensions; scores are summed with
+// subgroup shuffles. Online softmax per block of keys. D % 4 == 0, D <= 128.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#define QB 16u
+#define KB 16u
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC {
+    FBuf Q; FBuf Kc; FBuf Vc; FBuf O;
+    uint pos0, H, Hk, q_stride, kv_dim, D, n;
+    float scale;
+} pc;
+shared float ks[KB * 128u];
+shared float vs[KB * 128u];
+
+void main() {
+    const uint hh = gl_WorkGroupID.x, i0 = gl_WorkGroupID.y * QB, tid = gl_LocalInvocationID.x;
+    const uint qi = tid >> 2, part = tid & 3u, i = i0 + qi, DP = pc.D / 4u, d0 = part * DP;
+    const uint koff = (hh / (pc.H / pc.Hk)) * pc.D;
+    const bool live = i < pc.n;
+    float      q[32], acc[32];
+    for (uint e = 0u; e < 32u; e++) {
+        q[e]   = live && e < DP ? pc.Q.v[i * pc.q_stride + hh * pc.D + d0 + e] * pc.scale : 0.0;
+        acc[e] = 0.0;
+    }
+    float      m = -1.0 / 0.0, l = 0.0;
+    const uint last = pc.pos0 + min(i0 + QB, pc.n) - 1u;  // last key any query here attends to
+    for (uint j0 = 0u; j0 <= last; j0 += KB) {
+        barrier();
+        for (uint idx = tid; idx < KB * pc.D; idx += 64u) {
+            const uint jj = idx / pc.D, d = idx - jj * pc.D, j = j0 + jj;
+            ks[idx] = j <= last ? pc.Kc.v[j * pc.kv_dim + koff + d] : 0.0;
+            vs[idx] = j <= last ? pc.Vc.v[j * pc.kv_dim + koff + d] : 0.0;
+        }
+        barrier();
+        float s[KB];
+        float bm = -1.0 / 0.0;
+        for (uint jj = 0u; jj < KB; jj++) {
+            float p = 0.0;
+            for (uint e = 0u; e < 32u; e++)
+                if (e < DP) p += q[e] * ks[jj * pc.D + d0 + e];
+            p += subgroupShuffleXor(p, 1u);
+            p += subgroupShuffleXor(p, 2u);
+            s[jj] = live && j0 + jj <= pc.pos0 + i ? p : -1.0 / 0.0;
+            bm    = max(bm, s[jj]);
+        }
+        if (bm > -1.0 / 0.0) {
+            const float m_new = max(m, bm), corr = exp(m - m_new);
+            l *= corr;
+            for (uint e = 0u; e < 32u; e++) acc[e] *= corr;
+            for (uint jj = 0u; jj < KB; jj++) {
+                const float p = exp(s[jj] - m_new);
+                l += p;
+                for (uint e = 0u; e < 32u; e++)
+                    if (e < DP) acc[e] += p * vs[jj * pc.D + d0 + e];
+            }
+            m = m_new;
+        }
+    }
+    if (live)
+        for (uint e = 0u; e < DP; e++) pc.O.v[i * pc.q_stride + hh * pc.D + d0 + e] = acc[e] / l;
+}

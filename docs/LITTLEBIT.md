@@ -310,5 +310,20 @@ For comparison, Qwen3-8B Q4_K_M from llama.cpp is about 5.0 GB, but its quality 
   - A trained Qwen3-0.6B: logits within 3e-5 of the CPU backend.
   - The trained Qwen3-8B (Q4_K embeddings, Q6_K lm_head): the same greedy tokens as CPU and Metal, and WikiText-2 perplexity of 31.6119 at 512 tokens against 31.6113 on Metal.
 - **CI:** the Linux x86-64 and arm64 jobs run the kernel test and the family checks on lavapipe (Mesa's CPU Vulkan driver). The Windows jobs build the backend; hosted runners have no Vulkan driver to run it.
-- **Speed, not yet tuned:** on the M5 through MoltenVK, Qwen3-0.6B decodes at about 80 tok/s (Metal: about 310) and Qwen3-8B at about 38 tok/s (Metal: about 86). Prefill is much slower than Metal at long prompts: there are no tiled matrix kernels yet, and attention handles one query per workgroup. MoltenVK numbers are only a rough guide, since each barrier is costly there; tuning needs timings on Windows and Linux GPUs, with `ROKAIKO_LB_VULKAN_PROFILE=1`.
-- **Next:** tiled prefill kernels (shared-memory tiles, then cooperative matrices where the driver has them), a blocked prefill attention, fewer barriers through fusion (RMSNorm into stage 1, SwiGLU into the down projection), and timings on real Windows GPUs.
+- **Speed:** on the M5 through MoltenVK, Qwen3-0.6B decodes at about 80 tok/s (Metal: about 310) and Qwen3-8B at about 38 tok/s (Metal: about 86). MoltenVK numbers are only a rough guide, since each barrier is costly there; tuning needs timings on Windows and Linux GPUs, with `ROKAIKO_LB_VULKAN_PROFILE=1`.
+- **Tiled prefill (2026-12-11):** from 16 tokens on, prefill uses tiled kernels instead of the matrix-vector ones:
+  - `binmm.comp` (sign stages 1 and 2): 64 rows x 64 tokens per workgroup. Each 32-bit sign word and the matching 32 x 64 activation slice go to shared memory; each thread accumulates 4 rows x 8 tokens with one multiply-add by +-1 per value.
+  - `wmm.comp` (lm_head): 64 rows x 32 tokens, rows dequantized into shared memory 32 values at a time.
+  - `attn_prefill.comp`: 16 queries per workgroup share each block of 16 keys and values in shared memory; four threads split a query's dimensions.
+
+  Results agree with the CPU backend as before: on Qwen3-8B after a 375-token prompt, the log-sum-exp is within 5e-5 at every position and the top token matches at all 398 positions. Prefill speed on the M5 through MoltenVK:
+
+  | Model, prompt | Before | Tiled | Metal |
+  |---|---|---|---|
+  | Qwen3-0.6B, 375 tokens | 451 tok/s | 1,736 tok/s | 4,985 tok/s |
+  | Qwen3-0.6B, 667 tokens | 429 tok/s | 1,462 tok/s | 3,529 tok/s |
+  | Qwen3-8B, 375 tokens | 73 tok/s | 199 tok/s | 666 tok/s |
+  | Qwen3-8B, 667 tokens | 67 tok/s | 178 tok/s | 562 tok/s |
+
+  Metal uses the M5's matrix units for prefill; the Vulkan sign stages run in FP32 at roughly half the GPU's FP32 peak, and they take about three quarters of prefill time.
+- **Next:** cooperative matrices (`VK_KHR_cooperative_matrix`) or packed FP16 for the sign stages where the driver has them, fewer barriers through fusion (RMSNorm into stage 1, SwiGLU into the down projection), and timings on real Windows GPUs.

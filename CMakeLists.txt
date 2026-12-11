@@ -198,13 +198,14 @@ if(LB_VULKAN)
   set(LB_VK_GEN "${CMAKE_CURRENT_BINARY_DIR}/lb_gen")
   set(LB_VK_INCLUDES "${LB_VK_DIR}/common.glsl" "${LB_VK_DIR}/quant.glsl" "${LB_VK_DIR}/reduce.glsl")
   # name[:source:-DA=1,-DB=2]
-  set(LB_VK_VARIANTS rms bias swiglu rope attn)
+  set(LB_VK_VARIANTS rms bias swiglu rope attn attn_prefill
+      "stage1_mm:binmm:-DSTAGE=1" "stage2_mm:binmm:-DSTAGE=2")
   foreach(nt 1 4 8)
     list(APPEND LB_VK_VARIANTS "stage1_${nt}:binmv:-DSTAGE=1,-DNT=${nt}u" "stage2_${nt}:binmv:-DSTAGE=2,-DNT=${nt}u")
   endforeach()
   foreach(t 0 1 2 3)
     list(APPEND LB_VK_VARIANTS "embed_${t}:embed:-DWTYPE=${t}" "wmat_${t}_1:wmat:-DWTYPE=${t},-DNT=1u"
-                               "wmat_${t}_8:wmat:-DWTYPE=${t},-DNT=8u")
+                               "wmat_${t}_8:wmat:-DWTYPE=${t},-DNT=8u" "wmm_${t}:wmm:-DWTYPE=${t}")
   endforeach()
   set(LB_VK_HEADERS "")
   set(LB_VK_TABLE "")

@@ -26,7 +26,7 @@ double rel_err(const std::vector<float> & a, const std::vector<float> & b) {
         num = std::max(num, std::fabs(static_cast<double>(a[i]) - b[i]));
         den = std::max(den, std::fabs(static_cast<double>(b[i])));
     }
-    return den > 0 ? num / den : num;
+    return den > 0 ? num / den : 1.0;  // an all-zero reference means the test itself is broken
 }
 
 void check(bool ok, const std::string & what, double err) {
@@ -90,7 +90,7 @@ int main() {
     ThreadPool   pool(4);
 
     // Stage 1 and stage 2 against binary_matmul_naive, at decode and prefill batch sizes.
-    for (int n : {1, 3, 8, 21})
+    for (int n : {1, 3, 8, 15, 16, 21, 70})  // 16 and up: the tiled kernels
         for (int K : {64, 1024})
             for (int M : {48, 200}) {
                 const int             words = K / 32;
@@ -107,7 +107,7 @@ int main() {
                 const double e = rel_err(got, want);
                 check(e < 1e-5, "stage1 n=" + std::to_string(n) + " K=" + std::to_string(K) + " M=" + std::to_string(M), e);
             }
-    for (int n : {1, 5, 16})
+    for (int n : {1, 5, 16, 33})
         for (int K : {37, 96, 300})  // K need not be a multiple of 32 in stage 2
             for (bool acc : {false, true}) {
                 const int M = 72, words = (K + 31) / 32, stride = 32 * words;
@@ -148,7 +148,7 @@ int main() {
         vk->embed(W, tok.data(), static_cast<int>(tok.size()), got.data());
         for (size_t i = 0; i < tok.size(); i++) dequant_row(W, tok[i], want.data() + i * K);
         check(got == want, std::string("embed ") + wtype_name(t) + " exact", rel_err(got, want));
-        for (int n : {1, 9}) {
+        for (int n : {1, 9, 16, 37}) {
             const auto         A = randv(static_cast<size_t>(n) * K, rng);
             std::vector<float> g(static_cast<size_t>(n) * M), w(g.size());
             vk->qmat_matmul(A.data(), n, W, g.data());

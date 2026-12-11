@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Tiled lm_head for prefill (16 or more tokens); same contract as wmat.comp.
+// A workgroup of 128 threads computes 64 rows x 32 tokens. For each 32-value
+// group, 64 threads dequantize one row each into shared memory, the 32 x 32
+// activation slice is staged beside it, and each thread accumulates 4 rows x 4 tokens.
+// Rows: (gl_WorkGroupID.x + 32768 * gl_WorkGroupID.z) * 64.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "quant.glsl"
+#define TM 64u
+#define TN 32u
+layout(local_size_x = 128) in;
+layout(push_constant, std430) uniform PC {
+    UBuf W; FBuf X; FBuf Y;
+    uint M, K, n, x_stride, y_stride;
+} pc;
+shared vec4 ws[32u * (TM / 4u)];  // [k][row / 4]
+shared vec4 xs[32u * (TN / 4u)];  // [k][token / 4]
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, rg = tid >> 3, tg = tid & 7u;
+    const uint m0 = (gl_WorkGroupID.x + 32768u * gl_WorkGroupID.z) * TM, t0 = gl_WorkGroupID.y * TN;
+    const uint rb = row_bytes(pc.K);
+    vec4       acc[4];
+    for (uint r = 0u; r < 4u; r++) acc[r] = vec4(0.0);
+    for (uint c = 0u; c < pc.K / 32u; c++) {
+        barrier();
+        for (uint e = 0u; e < 8u; e++) {
+            const uint idx = tid + 128u * e, t = idx >> 5, k = idx & 31u, tok = t0 + t;
+            xs[k * 8u + (t >> 2)][t & 3u] = tok < pc.n ? pc.X.v[tok * pc.x_stride + 32u * c + k] : 0.0;
+        }
+        if (tid < TM) {
+            float v[32];
+            if (m0 + tid < pc.M) deq32(pc.W, (m0 + tid) * rb, c, v);
+            else
+                for (uint l = 0u; l < 32u; l++) v[l] = 0.0;
+            for (uint l = 0u; l < 32u; l++) ws[l * 16u + (tid >> 2)][tid & 3u] = v[l];
+        }
+        barrier();
+        for (uint k = 0u; k < 32u; k++) {
+            const vec4 x = xs[k * 8u + tg], w = ws[k * 16u + rg];
+            for (uint r = 0u; r < 4u; r++) acc[r] += w[r] * x;
+        }
+    }
+    for (uint r = 0u; r < 4u; r++) {
+        const uint m = m0 + rg * 4u + r;
+        if (m >= pc.M) break;
+        for (uint c = 0u; c < 4u; c++) {
+            const uint tok = t0 + tg * 4u + c;
+            if (tok < pc.n) pc.Y.v[tok * pc.y_stride + m] = acc[r][c];
+        }
+    }
+}

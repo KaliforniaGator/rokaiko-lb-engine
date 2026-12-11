@@ -140,14 +140,21 @@ struct PcAttn {
     uint32_t pos0, H, Hk, q_stride, kv_dim, D;
     float    scale;
 };
+struct PcAttnPrefill {
+    uint64_t Q, Kc, Vc, O;
+    uint32_t pos0, H, Hk, q_stride, kv_dim, D, n;
+    float    scale;
+};
 constexpr uint32_t kPushBytes = 128;
 static_assert(sizeof(PcStage1) <= kPushBytes && sizeof(PcStage2) <= kPushBytes && sizeof(PcAttn) <= kPushBytes &&
-                  sizeof(PcRope) <= kPushBytes,
+                  sizeof(PcRope) <= kPushBytes && sizeof(PcAttnPrefill) <= kPushBytes,
               "push constants exceed the guaranteed 128 bytes");
 
 // The matrix kernels compute kRowsPerGroup rows per workgroup (RW in binmv.comp
-// and wmat.comp) for 1, 4 or 8 tokens at a time (NT).
-constexpr uint32_t kRowsPerGroup = 8;
+// and wmat.comp) for 1, 4 or 8 tokens at a time (NT). From kTiledMinTokens on,
+// the tiled kernels (binmm.comp, wmm.comp: 64 rows x 32 tokens per workgroup)
+// and the blocked prefill attention (16 queries per workgroup) take over.
+constexpr uint32_t kRowsPerGroup = 8, kTiledMinTokens = 16, kTileRows = 64, kTileTokens = 32, kSignTileTokens = 64, kAttnQueries = 16;
 inline uint32_t    tok_tile(uint32_t n) { return n == 1 ? 1 : n <= 4 ? 4 : 8; }
 
 // ------------------------------------------------------------------ context
@@ -324,9 +331,11 @@ struct Ctx {
         VkPhysicalDeviceProperties2        sp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         sp2.pNext = &sgp;
         vk.vkGetPhysicalDeviceProperties2(phys, &sp2);
-        const VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-        if (!(sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || (sgp.supportedOperations & need) != need) {
-            err = device_name + " lacks subgroup arithmetic in compute shaders";
+        const VkSubgroupFeatureFlags need =
+            VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        if (!(sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) || (sgp.supportedOperations & need) != need ||
+            sgp.subgroupSize < 4) {
+            err = device_name + " lacks subgroup arithmetic and shuffles in compute shaders";
             return false;
         }
         if (props2.properties.limits.maxPushConstantsSize < kPushBytes) {
@@ -575,16 +584,25 @@ struct Ctx {
     // ----------------------------------------------------------- dispatches
 
     void stage1(const PcStage1 & a, bool sync = true) const {
+        if (a.n >= kTiledMinTokens)
+            return dispatch("stage1_mm", a, ceil_div(a.M, kTileRows), ceil_div(a.n, kSignTileTokens), 2, sync);
         const uint32_t nt = tok_tile(a.n);
         dispatch("stage1_" + std::to_string(nt), a, ceil_div(a.M, kRowsPerGroup), ceil_div(a.n, nt), 2, sync);
     }
     void stage2(const PcStage2 & a, bool sync = true) const {
+        if (a.n >= kTiledMinTokens)
+            return dispatch("stage2_mm", a, ceil_div(a.M, kTileRows), ceil_div(a.n, kSignTileTokens), 1, sync);
         const uint32_t nt = tok_tile(a.n);
         dispatch("stage2_" + std::to_string(nt), a, ceil_div(a.M, kRowsPerGroup), ceil_div(a.n, nt), 1, sync);
     }
     void wmat(WType t, const PcWmat & a) const {
         if (a.K % 32 || a.K % static_cast<uint32_t>(wtype_block(t)))
             throw std::runtime_error("matrix rows do not fit the block size");
+        if (a.n >= kTiledMinTokens) {
+            const uint32_t groups = ceil_div(a.M, kTileRows);
+            return dispatch("wmm_" + wname(t), a, std::min(groups, 32768u), ceil_div(a.n, kTileTokens),
+                            ceil_div(groups, 32768u));
+        }
         const uint32_t nt = a.n == 1 ? 1 : 8, groups = ceil_div(a.M, kRowsPerGroup);
         dispatch("wmat_" + wname(t) + "_" + std::to_string(nt), a, std::min(groups, 32768u), ceil_div(a.n, nt),
                  ceil_div(groups, 32768u));
@@ -889,8 +907,11 @@ void VulkanModel::eval(const int32_t * tokens, int n, int pos, bool all_logits, 
             x.dispatch("rope", PcRope{q, L.q_norm, I.cosb.addr, I.sinb.addr, H, q_dim, P0, D, norm, c.rms_eps}, H, N, 1,
                        false);
             x.dispatch("rope", PcRope{kc_new, L.k_norm, I.cosb.addr, I.sinb.addr, Hk, kv_dim, P0, D, norm, c.rms_eps}, Hk, N);
-            x.dispatch("attn", PcAttn{q, kc, vc, att, P0, H, Hk, q_dim, kv_dim, D, 1.0f / std::sqrt(static_cast<float>(D))},
-                       H, N);
+            const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+            if (N >= kTiledMinTokens && D % 4 == 0)
+                x.dispatch("attn_prefill", PcAttnPrefill{q, kc, vc, att, P0, H, Hk, q_dim, kv_dim, D, N, scale}, H,
+                           ceil_div(N, kAttnQueries));
+            else x.dispatch("attn", PcAttn{q, kc, vc, att, P0, H, Hk, q_dim, kv_dim, D, scale}, H, N);
 
             linears(x, N, {{&L.o, att, h, t[0], t[1], q_dim, E, true}});  // residual add
             x.dispatch("rms", PcRms{h, L.ffn_norm, xn, E, E, E, c.rms_eps}, N);

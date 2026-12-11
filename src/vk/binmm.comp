@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Tiled sign-matrix kernels for prefill (16 or more tokens); same contracts as
+// binmv.comp (STAGE 1 and STAGE 2). A workgroup of 128 threads computes a tile
+// of 64 output rows x 64 tokens. For each 32-bit word of the rows, the 32 x 64
+// activation slice and the 64 sign words go to shared memory; each thread then
+// accumulates 4 rows x 8 tokens, one fused multiply-add by +-1 per value.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define TM 64u
+#define TN 64u
+layout(local_size_x = 128) in;
+#if STAGE == 1
+layout(push_constant, std430) uniform PC {
+    UBuf S0; UBuf S1; FBuf X; FBuf sc0; FBuf sc1; FBuf so0; FBuf so1; FBuf Y0; FBuf Y1;
+    uint M, words, K, n, x_stride, y_stride;
+} pc;
+#else
+layout(push_constant, std430) uniform PC {
+    UBuf S0; UBuf S1; FBuf X0; FBuf X1; FBuf so0; FBuf so1; FBuf Y;
+    uint M, words, K, n, x_stride, y_stride, accumulate;
+} pc;
+shared vec4 xs1[32u * (TN / 4u)];
+shared uint sw1[TM];
+#endif
+shared vec4 xs0[32u * (TN / 4u)];  // [k][token / 4]
+shared uint sw0[TM];
+
+float sgn(uint word, uint k) { return uintBitsToFloat(0x3f800000u | (((word >> k) & 1u) << 31)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, rg = tid >> 3, tg = tid & 7u;
+    const uint m0 = gl_WorkGroupID.x * TM, t0 = gl_WorkGroupID.y * TN;
+#if STAGE == 1
+    const bool p  = gl_WorkGroupID.z != 0u;
+    UBuf       S0 = p ? pc.S1 : pc.S0;
+    FBuf       sc = p ? pc.sc1 : pc.sc0;
+#else
+    UBuf S0 = pc.S0;
+    vec4 acc1[8];
+#endif
+    vec4 acc0[8];
+    for (uint r = 0u; r < 8u; r++) {  // [row * 2 + token half]
+        acc0[r] = vec4(0.0);
+#if STAGE == 2
+        acc1[r] = vec4(0.0);
+#endif
+    }
+    for (uint w = 0u; w < pc.words; w++) {
+        barrier();
+        for (uint e = 0u; e < 16u; e++) {  // 2048 activations: k fastest, for coalesced loads
+            const uint idx = tid + 128u * e, t = idx >> 5, k = idx & 31u;
+            const uint tok = t0 + t, kk = 32u * w + k;
+            const bool in_ = tok < pc.n && kk < pc.K;
+#if STAGE == 1
+            xs0[k * 16u + (t >> 2)][t & 3u] = in_ ? pc.X.v[tok * pc.x_stride + kk] * sc.v[kk] : 0.0;
+#else
+            xs0[k * 16u + (t >> 2)][t & 3u] = in_ ? pc.X0.v[tok * pc.x_stride + kk] : 0.0;
+            xs1[k * 16u + (t >> 2)][t & 3u] = in_ ? pc.X1.v[tok * pc.x_stride + kk] : 0.0;
+#endif
+        }
+        if (tid < TM) {
+            const bool in_ = m0 + tid < pc.M;
+            sw0[tid]       = in_ ? S0.v[(m0 + tid) * pc.words + w] : 0u;
+#if STAGE == 2
+            sw1[tid] = in_ ? pc.S1.v[(m0 + tid) * pc.words + w] : 0u;
+#endif
+        }
+        barrier();
+        uint b0[4];
+        for (uint r = 0u; r < 4u; r++) b0[r] = sw0[rg * 4u + r];
+#if STAGE == 2
+        uint b1[4];
+        for (uint r = 0u; r < 4u; r++) b1[r] = sw1[rg * 4u + r];
+#endif
+        for (uint k = 0u; k < 32u; k++) {
+            const vec4 x0a = xs0[k * 16u + tg], x0b = xs0[k * 16u + 8u + tg];
+            for (uint r = 0u; r < 4u; r++) {
+                const float sg = sgn(b0[r], k);
+                acc0[2u * r]      = fma(vec4(sg), x0a, acc0[2u * r]);
+                acc0[2u * r + 1u] = fma(vec4(sg), x0b, acc0[2u * r + 1u]);
+            }
+#if STAGE == 2
+            const vec4 x1a = xs1[k * 16u + tg], x1b = xs1[k * 16u + 8u + tg];
+            for (uint r = 0u; r < 4u; r++) {
+                const float sg = sgn(b1[r], k);
+                acc1[2u * r]      = fma(vec4(sg), x1a, acc1[2u * r]);
+                acc1[2u * r + 1u] = fma(vec4(sg), x1b, acc1[2u * r + 1u]);
+            }
+#endif
+        }
+    }
+    for (uint r = 0u; r < 4u; r++) {
+        const uint m = m0 + rg * 4u + r;
+        if (m >= pc.M) break;
+        for (uint c = 0u; c < 8u; c++) {  // tokens tg*4 + c and 32 + tg*4 + c
+            const uint h = c >> 2, cc = c & 3u, tok = t0 + 32u * h + tg * 4u + cc;
+            if (tok >= pc.n) continue;
+#if STAGE == 1
+            FBuf so = p ? pc.so1 : pc.so0;
+            FBuf Y  = p ? pc.Y1 : pc.Y0;
+            Y.v[tok * pc.y_stride + m] = acc0[2u * r + h][cc] * so.v[m];
+#else
+            const uint  o = tok * pc.y_stride + m;
+            const float y = acc0[2u * r + h][cc] * pc.so0.v[m] + acc1[2u * r + h][cc] * pc.so1.v[m];
+            pc.Y.v[o]     = pc.accumulate != 0u ? pc.Y.v[o] + y : y;
+#endif
+        }
+    }
+}
