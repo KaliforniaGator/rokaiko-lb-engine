@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
 #include "lb_model.hpp"
+#include "lb_platform.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -123,7 +124,7 @@ LBLinear load_linear(const Gguf & g, const std::string & p, int d_out, int d_in)
 }
 
 bool has_gguf_magic(const std::string & path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(u8path(path), std::ios::binary);
     char          m[4] = {};
     return f.read(m, 4) && std::memcmp(m, "GGUF", 4) == 0;
 }
@@ -274,8 +275,7 @@ std::unique_ptr<Weights> Weights::load(const std::string & model_path, std::stri
     auto w = std::make_unique<Weights>();
     w->format = "safetensors";
     try {
-        const std::string dir = model_path.substr(0, model_path.find_last_of('/') + 1);
-        std::ifstream     f(dir + "config.json");
+        std::ifstream f(u8path(model_path).parent_path() / "config.json");
         if (!f) throw std::runtime_error("config.json not found next to " + model_path);
         const auto c = nlohmann::json::parse(f);
         Config &   g = w->cfg;

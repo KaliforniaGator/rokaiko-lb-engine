@@ -3,10 +3,12 @@
 #include "lb_kernels.hpp"
 
 // SIMD: NEON on arm64, AVX2+FMA on x86-64 when compiled with them, else scalar.
-#if defined(__ARM_NEON) && !defined(LB_SIMD_SCALAR)
+// MSVC defines _M_ARM64 rather than __ARM_NEON, and __AVX2__ without __FMA__
+// (its /arch:AVX2 includes FMA).
+#if (defined(__ARM_NEON) || defined(_M_ARM64)) && !defined(LB_SIMD_SCALAR)
 #include <arm_neon.h>
 #define LB_SIMD_NEON 1
-#elif defined(__AVX2__) && defined(__FMA__) && !defined(LB_SIMD_SCALAR)
+#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(LB_SIMD_SCALAR)
 #include <immintrin.h>
 #define LB_SIMD_AVX2 1
 #endif

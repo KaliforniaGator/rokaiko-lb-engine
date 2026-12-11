@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "lb_kernels.hpp"
@@ -47,7 +48,7 @@ inline float fp16_to_f32(uint16_t h) {
     } else if (e == 31) u = s | 0x7f800000u | m << 13;
     else u = s | (e + 112) << 23 | m << 13;
     float f;
-    __builtin_memcpy(&f, &u, 4);
+    std::memcpy(&f, &u, 4);
     return f;
 }
 

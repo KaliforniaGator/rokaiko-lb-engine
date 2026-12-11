@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
 // GGUF reader/writer tests for the LittleBit engine (LB-3). No model needed.
-#include <unistd.h>
-
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -23,17 +23,20 @@ void check(bool ok, const std::string & what) {
 }
 
 std::string tmpdir() {
-    char t[] = "/tmp/lb-gguf-test-XXXXXX";
-    return mkdtemp(t) ? std::string(t) : std::string("/tmp");
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path d = fs::temp_directory_path() / ("lb-gguf-test-" + std::to_string(stamp));
+    fs::create_directories(d);
+    return d.u8string();
 }
 
 std::vector<char> slurp(const std::string & p) {
-    std::ifstream f(p, std::ios::binary);
+    std::ifstream f(u8path(p), std::ios::binary);
     return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
 void spit(const std::string & p, const std::vector<char> & b, size_t n) {
-    std::ofstream(p, std::ios::binary).write(b.data(), static_cast<std::streamsize>(n));
+    std::ofstream(u8path(p), std::ios::binary).write(b.data(), static_cast<std::streamsize>(n));
 }
 
 // A tiny LittleBit-shaped header: hyperparameters and a tokenizer, no tensors needed for the vocab test.
@@ -180,7 +183,7 @@ int main() {
               "tokenizer keys copied byte for byte");
         const std::string p1 = ensure_vocab_cache(g, dir + "/cache/x", err);
         const std::string p2 = ensure_vocab_cache(g, dir + "/cache/x", err);
-        check(!p1.empty() && p1 == p2 && p1.find("/vocab-") != std::string::npos, "vocab cache path is stable");
+        check(!p1.empty() && p1 == p2 && u8path(p1).filename().u8string().rfind("vocab-", 0) == 0, "vocab cache path is stable");
     }
 
     std::printf(failures ? "FAILED %d\n" : "PASS\n", failures);

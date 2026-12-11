@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
 #include "lb_gguf.hpp"
+#include "lb_platform.hpp"
 #include "lb_quant.hpp"
 #include "lb_sha256.hpp"
-
-#include <fcntl.h>
-#include <pwd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -85,32 +80,16 @@ std::string shape_str(const std::vector<int64_t> & s) {
 
 // ------------------------------------------------------------------ reader
 
-Gguf::~Gguf() {
-    if (map_) munmap(map_, size_);
-}
-
 bool Gguf::open(const std::string & path, std::string & err) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        err = "cannot open " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || st.st_size < 24) {
-        ::close(fd);
+    if (!file_.open(path, err)) return false;
+    const size_t fsize = file_.size();
+    if (fsize < 24) {
+        file_.close();
         err = "not a GGUF file (too small): " + path;
         return false;
     }
-    size_ = static_cast<size_t>(st.st_size);
-    map_  = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (map_ == MAP_FAILED) {
-        map_ = nullptr;
-        err  = "mmap failed: " + std::string(std::strerror(errno));
-        return false;
-    }
     try {
-        Cursor c{static_cast<const uint8_t *>(map_), size_};
+        Cursor c{static_cast<const uint8_t *>(file_.data()), fsize};
         if (std::memcmp(c.take(4), "GGUF", 4) != 0) throw std::runtime_error("missing GGUF magic");
         const uint32_t version = c.get<uint32_t>();
         if (version != 3) throw std::runtime_error("unsupported GGUF version " + std::to_string(version));
@@ -129,7 +108,7 @@ bool Gguf::open(const std::string & path, std::string & err) {
                     for (uint64_t j = 0; j < kv.arr_n; j++) c.string();
                 } else {
                     const size_t s = scalar_size(kv.arr_type);
-                    if (s == 0 || kv.arr_n > (size_ / s)) throw std::runtime_error("invalid GGUF array: " + kv.key);
+                    if (s == 0 || kv.arr_n > (fsize / s)) throw std::runtime_error("invalid GGUF array: " + kv.key);
                     c.take(kv.arr_n * s);
                 }
             } else {
@@ -189,7 +168,7 @@ bool Gguf::open(const std::string & path, std::string & err) {
                 t.nbytes = static_cast<size_t>(t.numel() / in.ne[0]) * wtype_row_bytes(qt, in.ne[0]);
             }
             if (in.offset % alignment_) throw std::runtime_error("tensor " + in.name + ": misaligned data");
-            if (data > size_ || in.offset > size_ - data || t.nbytes > size_ - data - in.offset)
+            if (data > fsize || in.offset > fsize - data || t.nbytes > fsize - data - in.offset)
                 throw std::runtime_error("tensor " + in.name + ": data past end of file");
             t.data = c.base + data + in.offset;
             if (!tensors_.emplace(in.name, std::move(t)).second) throw std::runtime_error("duplicate tensor " + in.name);
@@ -330,7 +309,7 @@ std::vector<uint8_t> GgufWriter::header() const {
 
 bool GgufWriter::write(const std::string & path, std::string & err) const {
     const std::string tmp = path + ".tmp";
-    FILE *            f   = std::fopen(tmp.c_str(), "wb");
+    FILE *            f   = fopen_utf8(tmp, "wb");
     if (!f) {
         err = "cannot write " + tmp + ": " + std::strerror(errno);
         return false;
@@ -346,9 +325,10 @@ bool GgufWriter::write(const std::string & path, std::string & err) const {
         if (ok && padding) ok = std::fwrite(zeros, 1, padding, f) == padding;
     }
     ok = (std::fclose(f) == 0) && ok;
-    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
-        err = "write failed for " + path + ": " + std::strerror(errno);
-        std::remove(tmp.c_str());
+    if (!ok) err = "write failed for " + path + ": " + std::strerror(errno);
+    if (!ok || !replace_file(tmp, path, err)) {
+        std::error_code ec;
+        std::filesystem::remove(u8path(tmp), ec);
         return false;
     }
     return true;
@@ -383,43 +363,21 @@ std::vector<uint8_t> vocab_gguf_bytes(const Gguf & m) {
 }
 
 std::string default_cache_dir() {
-    const char * home = getenv("HOME");
-    if (home == nullptr || home[0] != '/') {
-        const struct passwd * pw = getpwuid(getuid());
-        home = pw != nullptr && pw->pw_dir != nullptr ? pw->pw_dir : nullptr;
-    }
-#if defined(__APPLE__)
-    return std::string(home ? home : "/tmp") + "/Library/Caches/rokaiko/littlebit";
-#else
-    const char * xdg = getenv("XDG_CACHE_HOME");
-    if (xdg != nullptr && xdg[0] == '/') return std::string(xdg) + "/rokaiko/littlebit";
-    return std::string(home ? home : "/tmp") + "/.cache/rokaiko/littlebit";
-#endif
+    return (u8path(user_cache_root()) / "rokaiko" / "littlebit").u8string();
 }
 
 bool gguf_architecture(const std::string & path, std::string & arch, std::string & err) {
     arch.clear();
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        err = "cannot open " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || st.st_size < 24) {
-        ::close(fd);
+    MappedFile file;
+    if (!file.open(path, err)) return false;
+    const size_t size = file.size();
+    if (size < 24) {
         err = "not a GGUF file (too small)";
-        return false;
-    }
-    const size_t size = static_cast<size_t>(st.st_size);
-    void *       map  = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (map == MAP_FAILED) {
-        err = "mmap failed: " + std::string(std::strerror(errno));
         return false;
     }
     bool ok = true;
     try {
-        Cursor c{static_cast<const uint8_t *>(map), size};
+        Cursor c{static_cast<const uint8_t *>(file.data()), size};
         if (std::memcmp(c.take(4), "GGUF", 4) != 0) throw std::runtime_error("missing GGUF magic");
         const uint32_t version = c.get<uint32_t>();
         if (version != 2 && version != 3) throw std::runtime_error("unsupported GGUF version " + std::to_string(version));
@@ -452,7 +410,6 @@ bool gguf_architecture(const std::string & path, std::string & arch, std::string
         err = e.what();
         ok  = false;
     }
-    munmap(map, size);
     return ok;
 }
 
@@ -464,28 +421,21 @@ std::string ensure_vocab_cache(const Gguf & m, const std::string & dir, std::str
         err = e.what();
         return "";
     }
-    const std::string path = dir + "/vocab-" + lb::sha256_hex(bytes.data(), bytes.size()) + ".gguf";
-    struct stat       st {};
-    if (stat(path.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) == bytes.size()) return path;
-    // mkdir -p
-    for (size_t i = 1; i <= dir.size(); i++)
-        if (i == dir.size() || dir[i] == '/') {
-            const std::string part = dir.substr(0, i);
-            if (mkdir(part.c_str(), 0700) != 0 && errno != EEXIST) {
-                err = "cannot create " + part + ": " + std::strerror(errno);
-                return "";
-            }
-        }
+    const std::string path =
+        (u8path(dir) / ("vocab-" + lb::sha256_hex(bytes.data(), bytes.size()) + ".gguf")).u8string();
+    if (file_has_size(path, bytes.size())) return path;
+    if (!make_dirs(dir, err)) return "";
     const std::string tmp = path + ".tmp";
-    FILE *            f   = std::fopen(tmp.c_str(), "wb");
+    FILE *            f   = fopen_utf8(tmp, "wb");
     bool              ok  = f != nullptr;
     if (ok) {
         ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
         ok = (std::fclose(f) == 0) && ok;
     }
-    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
-        err = "cannot write " + path + ": " + std::strerror(errno);
-        std::remove(tmp.c_str());
+    if (!ok) err = "cannot write " + path + ": " + std::strerror(errno);
+    if (!ok || !replace_file(tmp, path, err)) {
+        std::error_code ec;
+        std::filesystem::remove(u8path(tmp), ec);
         return "";
     }
     return path;

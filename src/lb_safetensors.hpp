@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "lb_platform.hpp"
+
 namespace rokaiko::lb {
 
 struct Tensor {
@@ -23,7 +25,6 @@ struct Tensor {
 class Safetensors {
   public:
     Safetensors() = default;
-    ~Safetensors();
     Safetensors(const Safetensors &)             = delete;
     Safetensors & operator=(const Safetensors &) = delete;
 
@@ -36,12 +37,11 @@ class Safetensors {
     const Tensor & get(const std::string & name, const std::string & dtype, std::vector<int64_t> shape) const;
     const std::map<std::string, Tensor> & tensors() const { return tensors_; }
     // The whole file mapping (page-aligned), for zero-copy GPU buffers.
-    const void * map_base() const { return map_; }
-    size_t       map_size() const { return size_; }
+    const void * map_base() const { return file_.data(); }
+    size_t       map_size() const { return file_.size(); }
 
   private:
-    void *                        map_  = nullptr;
-    size_t                        size_ = 0;
+    MappedFile                    file_;
     std::map<std::string, Tensor> tensors_;
 };
 

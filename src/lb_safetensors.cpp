@@ -2,11 +2,6 @@
 // Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
 #include "lb_safetensors.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <cstring>
 #include <stdexcept>
 
@@ -36,34 +31,18 @@ int64_t Tensor::numel() const {
     return n;
 }
 
-Safetensors::~Safetensors() {
-    if (map_) munmap(map_, size_);
-}
-
 bool Safetensors::open(const std::string & path, std::string & err) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        err = "cannot open " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    struct stat st {};
-    if (fstat(fd, &st) != 0 || st.st_size < 8) {
-        ::close(fd);
+    if (!file_.open(path, err)) return false;
+    const size_t fsize = file_.size();
+    if (fsize < 8) {
+        file_.close();
         err = "not a safetensors file (too small): " + path;
         return false;
     }
-    size_ = static_cast<size_t>(st.st_size);
-    map_  = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-    ::close(fd);
-    if (map_ == MAP_FAILED) {
-        map_ = nullptr;
-        err  = "mmap failed: " + std::string(std::strerror(errno));
-        return false;
-    }
-    const auto * base = static_cast<const uint8_t *>(map_);
+    const auto * base = static_cast<const uint8_t *>(file_.data());
     uint64_t     hlen = 0;
     std::memcpy(&hlen, base, 8);  // little-endian on arm64
-    if (hlen == 0 || hlen > size_ - 8 || hlen > (100u << 20)) {
+    if (hlen == 0 || hlen > fsize - 8 || hlen > (100u << 20)) {
         err = "invalid safetensors header length";
         return false;
     }
@@ -75,7 +54,7 @@ bool Safetensors::open(const std::string & path, std::string & err) {
         return false;
     }
     const uint8_t * data      = base + 8 + hlen;
-    const size_t    data_size = size_ - 8 - hlen;
+    const size_t    data_size = fsize - 8 - hlen;
     for (auto it = h.begin(); it != h.end(); ++it) {
         if (it.key() == "__metadata__") continue;
         Tensor t;

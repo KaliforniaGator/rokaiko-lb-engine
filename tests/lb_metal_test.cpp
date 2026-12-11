@@ -234,7 +234,7 @@ void suite(MetalKernels * mk, bool tensor) {
         for (auto & w : W) {
             float    f = nd(rng) * 0.05f;
             uint32_t u;
-            __builtin_memcpy(&u, &f, 4);
+            std::memcpy(&u, &f, 4);
             w = static_cast<uint16_t>(u >> 16);
         }
         for (int n : {1, 6, 33}) {
@@ -265,7 +265,7 @@ void suite(MetalKernels * mk, bool tensor) {
         for (auto & b : W) b = static_cast<uint8_t>(ud(rng));
         auto put_half = [&](uint8_t * p, float f) {
             const _Float16 h = static_cast<_Float16>(f);
-            __builtin_memcpy(p, &h, 2);
+            std::memcpy(p, &h, 2);
         };
         const int bb = wtype_block_bytes(t);
         for (size_t b = 0; b < W.size() / bb; b++) {

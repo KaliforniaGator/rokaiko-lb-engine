@@ -15,6 +15,7 @@ cd "$ROOT"
 RUN="${BUILD:-$ROOT/build}/rokaiko-lb-run"
 CONVERT="${BUILD:-$ROOT/build}/rokaiko-lb-convert"
 [ -x "$RUN" ] && [ -x "$CONVERT" ] || { echo "missing tools; build first (see README)"; exit 1; }
+PY="${PYTHON:-python3}"  # Windows: PYTHON=python
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PROMPT="1,17,250,3,99,512,7,8,640,11,42,980,13,77,5,321,600,2,9,404"  # 20 tokens: tiled prefill
 fail=0
@@ -26,7 +27,7 @@ run_check() {  # label, model, ref_dir, extra env..., checks dump against the re
       ${BACKEND:+--backend "$BACKEND"} >"$TMP/run.log" 2>&1; then
     echo "  $label: FAIL (engine)"; sed 's/^/    /' "$TMP/run.log" | tail -3; fail=1; return
   fi
-  local out; out="$(python3 -I scripts/ref_forward.py "$dir/model.safetensors" "$TMP/d.json" ${TOL:+--rel-tol "$TOL"} 2>/dev/null || true)"
+  local out; out="$("$PY" -I scripts/ref_forward.py "$dir/model.safetensors" "$TMP/d.json" ${TOL:+--rel-tol "$TOL"} 2>/dev/null | tr -d '\r' || true)"
   local res; res="$(tail -1 <<<"$out")"
   echo "  $label: $res  ($(grep 'max |logit' <<<"$out" | sed 's/.*: //'); $(grep -o 'margin .*' <<<"$out"))"
   [ "$res" = PASS ] || fail=1
@@ -35,7 +36,7 @@ PROBE_DIR="$TMP/probe"
 variant() {  # name, make_synthetic args...
   local name="$1"; shift
   local dir="$TMP/$name"
-  python3 -I scripts/make_synthetic.py "$dir" "$@" >/dev/null || { echo "$name: generator failed"; fail=1; return; }
+  "$PY" -I scripts/make_synthetic.py "$dir" "$@" >/dev/null || { echo "$name: generator failed"; fail=1; return; }
   echo "== $name ($*)"
   BACKEND=cpu run_check "cpu safetensors" "$dir/model.safetensors" "$dir"
   "$CONVERT" "$dir" "$dir/m.gguf" --no-tokenizer --embd-type bf16 --output-type bf16 >"$TMP/conv.log" 2>&1 \
@@ -49,7 +50,7 @@ variant() {  # name, make_synthetic args...
   fi
 }
 # Tensor-unit prefill only where the GPU has it (M5 and later).
-python3 -I scripts/make_synthetic.py "$PROBE_DIR" --family qwen3 >/dev/null
+"$PY" -I scripts/make_synthetic.py "$PROBE_DIR" --family qwen3 >/dev/null
 "$CONVERT" "$PROBE_DIR" "$PROBE_DIR/m.gguf" --no-tokenizer --embd-type bf16 --output-type bf16 >/dev/null 2>&1
 PROBE="$("$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend metal 2>&1)" && METAL=1
 [[ "$PROBE" == *"prefill kernels tensor"* ]] && TENSOR=1

@@ -1,5 +1,7 @@
 # Rokaiko LB Engine: LittleBit inference. Metal on Apple Silicon; a portable CPU
-# backend on macOS and Linux (arm64 with NEON, x86-64 with AVX2+FMA, or scalar).
+# backend on macOS, Linux and Windows (arm64 with NEON, x86-64 with AVX2+FMA, or
+# scalar). On Windows, build with clang-cl (both architectures; llama.cpp needs
+# it on arm64) or MSVC (x86-64), with the Ninja generator from a VS dev shell.
 #
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 #   ctest --test-dir build --output-on-failure
@@ -90,9 +92,16 @@ endif()
 # --- the engine ---
 find_package(Threads REQUIRED)
 add_library(lb-engine STATIC
-  src/lb_safetensors.cpp src/lb_sha256.cpp src/lb_gguf.cpp src/lb_kernels.cpp src/lb_quant.cpp src/lb_model.cpp)
+  src/lb_platform.cpp src/lb_safetensors.cpp src/lb_sha256.cpp src/lb_gguf.cpp src/lb_kernels.cpp src/lb_quant.cpp
+  src/lb_model.cpp)
 target_include_directories(lb-engine PUBLIC src)
-target_compile_options(lb-engine PRIVATE -O3)
+if(MSVC)  # cl and clang-cl
+  # Sources are UTF-8; the CRT's "use the _s functions" warnings are noise here.
+  target_compile_options(lb-engine PUBLIC /utf-8)
+  target_compile_definitions(lb-engine PUBLIC _CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(lb-engine PRIVATE -O3)
+endif()
 target_link_libraries(lb-engine PUBLIC vendor::nlohmann Threads::Threads)
 # The target CPU: on macOS the architecture being built for, not the host's.
 set(LB_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
@@ -103,7 +112,13 @@ if(LB_TARGET_ARCH MATCHES ";")
   message(FATAL_ERROR "Build one architecture at a time (CMAKE_OSX_ARCHITECTURES=${LB_TARGET_ARCH})")
 endif()
 if(LB_TARGET_ARCH MATCHES "x86_64|AMD64|amd64" AND LB_X86_AVX2 AND NOT LB_SIMD_SCALAR)
-  target_compile_options(lb-engine PRIVATE -mavx2 -mfma)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    target_compile_options(lb-engine PRIVATE /arch:AVX2)  # includes FMA
+  elseif(MSVC)  # clang-cl
+    target_compile_options(lb-engine PRIVATE /clang:-mavx2 /clang:-mfma)
+  else()
+    target_compile_options(lb-engine PRIVATE -mavx2 -mfma)
+  endif()
 endif()
 if(LB_SIMD_SCALAR)
   target_compile_definitions(lb-engine PRIVATE LB_SIMD_SCALAR=1)
@@ -148,6 +163,11 @@ if(LB_BUILD_TOOLS)
 
   add_executable(rokaiko-lb-convert tools/lb_convert.cpp)
   target_link_libraries(rokaiko-lb-convert PRIVATE lb-engine ggml)
+  if(WIN32)
+    target_sources(rokaiko-lb-run PRIVATE tools/utf8.manifest)
+    target_sources(rokaiko-lb-convert PRIVATE tools/utf8.manifest)
+    target_link_libraries(rokaiko-lb-run PRIVATE psapi)
+  endif()
 endif()
 
 if(LB_BUILD_TESTS)
@@ -172,5 +192,6 @@ if(LB_BUILD_TESTS)
     add_test(NAME lb_quant COMMAND lb-quant-test)
   endif()
 
-  add_test(NAME lbfmt_python COMMAND python3 -I "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_lbfmt.py")
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME lbfmt_python COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_lbfmt.py")
 endif()

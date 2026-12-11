@@ -42,7 +42,6 @@ struct GgufKV {
 class Gguf {
   public:
     Gguf() = default;
-    ~Gguf();
     Gguf(const Gguf &)             = delete;
     Gguf & operator=(const Gguf &) = delete;
 
@@ -63,13 +62,12 @@ class Gguf {
     const Tensor & get(const std::string & name, const std::string & dtype, std::vector<int64_t> shape) const;
     const std::map<std::string, Tensor> & tensors() const { return tensors_; }
 
-    const void * map_base() const { return map_; }
-    size_t       map_size() const { return size_; }
+    const void * map_base() const { return file_.data(); }
+    size_t       map_size() const { return file_.size(); }
     uint32_t     alignment() const { return alignment_; }
 
   private:
-    void *                        map_ = nullptr;
-    size_t                        size_ = 0;
+    MappedFile                    file_;
     uint32_t                      alignment_ = 32;
     std::vector<GgufKV>           kvs_;
     std::map<std::string, size_t> kv_index_;

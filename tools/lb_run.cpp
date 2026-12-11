@@ -37,15 +37,22 @@
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
-#endif
-#include <sys/stat.h>
+#elif defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+// After windows.h.
+#include <psapi.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -54,6 +61,7 @@
 #include <nlohmann/json.hpp>
 
 #include "lb_gguf.hpp"
+#include "lb_platform.hpp"
 #if defined(LB_HAVE_METAL)
 #include "lb_metal.hpp"
 #endif
@@ -136,8 +144,15 @@ double median(std::vector<double> v) {
 }
 
 // Resident set and physical footprint (the figure Activity Monitor shows as Memory).
+// Windows: working set, and private bytes as the footprint.
 std::pair<int64_t, int64_t> memory_now() {
-#if !defined(__APPLE__)
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc)))
+        return {0, 0};
+    return {static_cast<int64_t>(pmc.WorkingSetSize), static_cast<int64_t>(pmc.PrivateUsage)};
+#elif !defined(__APPLE__)
     long          pages = 0, rss = 0;  // /proc/self/statm: size resident ...; no footprint figure, so RSS twice
     std::ifstream f("/proc/self/statm");
     if (!(f >> pages >> rss)) return {0, 0};
@@ -246,7 +261,7 @@ int main(int argc, char ** argv) {
     // ---------------------------------------------------------------- perplexity
     if (!ppl_path.empty()) {
         if (ctx == 0) ctx = 2048;
-        std::ifstream f(ppl_path, std::ios::binary);
+        std::ifstream f(u8path(ppl_path), std::ios::binary);
         if (!f) {
             std::fprintf(stderr, "cannot read %s\n", ppl_path.c_str());
             return 1;
@@ -305,7 +320,7 @@ int main(int argc, char ** argv) {
         return true;
     };
     if (!score_path.empty()) {
-        std::ifstream f(score_path);
+        std::ifstream f(u8path(score_path));
         if (!f) {
             std::fprintf(stderr, "cannot read %s\n", score_path.c_str());
             return 1;
@@ -372,7 +387,7 @@ int main(int argc, char ** argv) {
 
     // ---------------------------------------------------------------- prompt
     if (!prompt_file.empty()) {
-        std::ifstream pf(prompt_file, std::ios::binary);
+        std::ifstream pf(u8path(prompt_file), std::ios::binary);
         if (!pf) {
             std::fprintf(stderr, "cannot read %s\n", prompt_file.c_str());
             return 1;
@@ -444,11 +459,11 @@ int main(int argc, char ** argv) {
                 decode_tps.push_back((max_tokens - 1) / dc);
             }
         }
-        const auto  mem = memory_now();
-        struct stat sb {};
-        stat(model_path.c_str(), &sb);
+        const auto      mem = memory_now();
+        std::error_code ec;
+        const auto      file_bytes = std::filesystem::file_size(u8path(model_path), ec);
         json out = {{"backend", model->name()},
-                    {"model_file_bytes", static_cast<int64_t>(sb.st_size)},
+                    {"model_file_bytes", ec ? int64_t(0) : static_cast<int64_t>(file_bytes)},
                     {"prompt_tokens", P},
                     {"max_tokens", max_tokens},
                     {"ctx", ctx},
@@ -511,7 +526,7 @@ int main(int argc, char ** argv) {
                   {"backend", model->name()},
                   {"threads", threads},
                   {"positions", positions}};
-        std::ofstream(dump) << d.dump() << "\n";
+        std::ofstream(u8path(dump)) << d.dump() << "\n";
     }
     if (vm) llama_model_free(vm);
     return 0;

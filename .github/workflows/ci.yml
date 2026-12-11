@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
 #
-# Builds the engine and its tools on Linux and runs the unit tests and the
-# float64 family checks (scripts/test-families.sh) for each CPU variant.
-# Apple Silicon (Metal) is tested locally; Windows joins with LB-9.
+# Builds the engine and its tools on Linux and Windows and runs the unit tests
+# and the float64 family checks (scripts/test-families.sh) for each CPU variant.
+# Apple Silicon (Metal) is tested locally.
 name: CI
 
 on:
@@ -52,3 +52,60 @@ jobs:
 
       - name: Family checks against the float64 reference
         run: BUILD=build ./scripts/test-families.sh
+
+  windows:
+    name: Windows ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86-64 AVX2 clang-cl,   runner: windows-2025,   arch: x64,   cc: clang-cl, flags: "" }
+          - { name: x86-64 scalar clang-cl, runner: windows-2025,   arch: x64,   cc: clang-cl, flags: "-DLB_X86_AVX2=OFF" }
+          - { name: x86-64 AVX2 MSVC,       runner: windows-2025,   arch: x64,   cc: cl,       flags: "" }
+          - { name: arm64 NEON clang-cl,    runner: windows-11-arm, arch: arm64, cc: clang-cl, flags: "" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install NumPy
+        run: python -m pip install --quiet numpy
+
+      # The Visual Studio developer environment (compilers, Windows SDK, Ninja),
+      # exported for the later steps.
+      - name: Visual Studio environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          if (-not $vs) { throw "Visual Studio not found" }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" ${{ matrix.arch }} >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $matches[1] -notmatch '^(GITHUB_|RUNNER_|NODE_OPTIONS$)') { "$($matches[1])=$($matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+          }
+          $host_dir = if ("${{ matrix.arch }}" -eq "arm64") { "ARM64" } else { "x64" }
+          $cc = "${{ matrix.cc }}"
+          if ($cc -eq "clang-cl") {
+            $cands = @("$vs\VC\Tools\Llvm\$host_dir\bin\clang-cl.exe", "$env:ProgramFiles\LLVM\bin\clang-cl.exe")
+            $cc = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $cc) { throw "clang-cl not found" }
+          }
+          "LB_CC=$cc" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          & $env:LB_CC --version
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$env:LB_CC" "-DCMAKE_CXX_COMPILER=$env:LB_CC" ${{ matrix.flags }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Family checks against the float64 reference
+        shell: bash
+        run: PYTHON=python BUILD=build ./scripts/test-families.sh

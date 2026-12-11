@@ -3,6 +3,7 @@
 // Kernel tests for the LittleBit CPU engine: optimized paths against scalar oracles.
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -61,7 +62,7 @@ int main() {
         for (auto & w : W) {
             float    f = nd(rng) * 0.05f;
             uint32_t u;
-            __builtin_memcpy(&u, &f, 4);
+            std::memcpy(&u, &f, 4);
             w = static_cast<uint16_t>(u >> 16);
         }
         for (int n : {1, 6}) {

@@ -56,7 +56,7 @@ namespace {
 constexpr int32_t TOK_NORMAL = 1, TOK_CONTROL = 3, TOK_USER_DEFINED = 4, TOK_UNUSED = 5;
 
 json read_json(const std::string & path) {
-    std::ifstream f(path);
+    std::ifstream f(u8path(path));
     if (!f) throw std::runtime_error("cannot read " + path);
     return json::parse(f);
 }

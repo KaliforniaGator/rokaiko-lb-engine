@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <thread>
 #include <vector>
@@ -35,7 +36,7 @@ class ThreadPool {
 inline float bf16_to_f32(uint16_t v) {
     uint32_t u = static_cast<uint32_t>(v) << 16;
     float    f;
-    __builtin_memcpy(&f, &u, 4);
+    std::memcpy(&f, &u, 4);
     return f;
 }
 
