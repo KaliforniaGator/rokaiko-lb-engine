@@ -85,7 +85,7 @@ endif()
 # --- the engine ---
 find_package(Threads REQUIRED)
 add_library(lb-engine STATIC
-  src/lb_safetensors.cpp src/lb_gguf.cpp src/lb_kernels.cpp src/lb_quant.cpp src/lb_model.cpp)
+  src/lb_safetensors.cpp src/lb_sha256.cpp src/lb_gguf.cpp src/lb_kernels.cpp src/lb_quant.cpp src/lb_model.cpp)
 target_include_directories(lb-engine PUBLIC src)
 target_compile_options(lb-engine PRIVATE -O3)
 target_link_libraries(lb-engine PUBLIC vendor::nlohmann Threads::Threads)

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "lb_gguf.hpp"
+#include "lb_sha256.hpp"
 
 using namespace rokaiko::lb;
 
@@ -57,6 +58,14 @@ void littlebit_keys(GgufWriter & w) {
 }  // namespace
 
 int main() {
+    {  // SHA-256 test vectors (FIPS 180-4 examples and NIST CAVP)
+        check(rokaiko::lb::sha256_hex("", 0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty");
+        check(rokaiko::lb::sha256_hex("abc", 3) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc");
+        const char * two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        check(rokaiko::lb::sha256_hex(two, std::strlen(two)) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 two blocks");
+        const std::string mil(1000000, 'a');
+        check(rokaiko::lb::sha256_hex(mil.data(), mil.size()) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "sha256 million a");
+    }
     const std::string dir = tmpdir(), path = dir + "/t.gguf";
     std::string       err;
 

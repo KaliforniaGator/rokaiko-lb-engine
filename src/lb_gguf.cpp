@@ -2,8 +2,8 @@
 // Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
 #include "lb_gguf.hpp"
 #include "lb_quant.hpp"
+#include "lb_sha256.hpp"
 
-#include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <pwd.h>
 #include <sys/mman.h>
@@ -464,11 +464,7 @@ std::string ensure_vocab_cache(const Gguf & m, const std::string & dir, std::str
         err = e.what();
         return "";
     }
-    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256(bytes.data(), static_cast<CC_LONG>(bytes.size()), digest);
-    char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
-    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) std::snprintf(hex + 2 * i, 3, "%02x", digest[i]);
-    const std::string path = dir + "/vocab-" + hex + ".gguf";
+    const std::string path = dir + "/vocab-" + lb::sha256_hex(bytes.data(), bytes.size()) + ".gguf";
     struct stat       st {};
     if (stat(path.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) == bytes.size()) return path;
     // mkdir -p
