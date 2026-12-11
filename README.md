@@ -32,7 +32,7 @@ It is the LittleBit engine of Rokaiko, published on its own.
 - **Ordinary GGUF models**, such as a Llama or Qwen `Q4_K_M` download. Those store normal quantized weight blocks, and the engine only has kernels for LittleBit's packed sign matrices. (Format version 2 does use Q4_K/Q6_K/Q8_0 blocks, but only for the embeddings and the output layer.) Use [llama.cpp](https://github.com/ggml-org/llama.cpp) for those files. The reverse holds too: llama.cpp refuses LittleBit files with "unknown model architecture", on purpose, so it can't misread them.
 - **Other architectures**: Mistral with sliding-window attention, Gemma, Qwen3.5 (linear attention), mixture-of-experts models, Llama with attention biases. Head sizes other than 64 and 128 run on the CPU backend only.
 - **Sharded safetensors checkpoints** (`model-00001-of-0000N.safetensors`). Merge them into one file first.
-- **GPUs other than Apple's.** Linux and Intel Macs get the CPU backend only (see [Build](#build)); there is no CUDA or Vulkan backend.
+- **GPUs other than Apple's.** Linux, Windows and Intel Macs get the CPU backend only (see [Build](#build)); there is no CUDA or Vulkan backend yet (a Vulkan backend for Windows is planned).
 - **Training.** The engine runs LittleBit models; it doesn't create them, and this repository has no training tools.
 
 **Not yet built:** sampling in `rokaiko-lb-run` other than greedy (the engine returns logits, so a host app can apply any sampler, as Rokaiko does with llama.cpp's), a server or library API beyond the C++ classes, a half-precision KV cache, and measurements on M1–M4.
@@ -51,8 +51,9 @@ The perplexity matches the model card to four significant figures, which checks 
 
 ## Requirements
 
-- macOS 13 or later on Apple Silicon (arm64) for the Metal backend; or Linux (or an Intel Mac) on x86-64 or arm64 for the CPU backend
-- CMake 3.24+ and a C++17 compiler (Xcode command line tools on macOS, GCC 9+ or Clang 10+ on Linux)
+- macOS 13 or later on Apple Silicon (arm64) for the Metal backend; or Linux, Windows 10/11 or an Intel Mac on x86-64 or arm64 for the CPU backend
+- CMake 3.24+ and a C++17 compiler (Xcode command line tools on macOS, GCC 9+ or Clang 10+ on Linux, Visual Studio 2022 or later on Windows with clang-cl, or MSVC on x86-64)
+- Python 3 with NumPy for the reference checks
 - Python 3 with NumPy, only for the scripts in `scripts/`
 
 ## Build
@@ -71,7 +72,17 @@ This fetches nlohmann/json and the pinned llama.cpp release (v1.1.0). llama.cpp 
 - `-DLB_BLAS=accelerate|openblas|builtin` picks the dense matrix multiply used by the CPU backend's prefill: Accelerate is the macOS default; the built-in kernel is the Linux default and needs nothing; `openblas` uses OpenBLAS (`libopenblas-dev`) and is faster for long prompts.
 - `-DLB_X86_AVX2=OFF` gives x86-64 CPUs without AVX2 and FMA (before 2013) the scalar kernels. arm64 always uses NEON.
 
-On Linux the same commands build the CPU backend; `rokaiko-lb-run` defaults to `--backend cpu` there and reports its kernels (for example `cpu avx2/builtin`). The CPU backend is checked against the float64 reference with NEON, AVX2 and scalar kernels (`scripts/test-families.sh`), on Linux x86-64 and arm64 in CI on every push. It computes the same thing as the Metal backend but is much slower for long prompts.
+On Linux the same commands build the CPU backend; `rokaiko-lb-run` defaults to `--backend cpu` there and reports its kernels (for example `cpu avx2/builtin`). The CPU backend is checked against the float64 reference with NEON, AVX2 and scalar kernels (`scripts/test-families.sh`), on Linux and Windows, x86-64 and arm64, in CI on every push. It computes the same thing as the Metal backend but is much slower for long prompts.
+
+On Windows, build from a Visual Studio developer prompt (x64 or ARM64) with Ninja. clang-cl is recommended and needed on arm64, where llama.cpp does not support MSVC:
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+The family checks run in Git Bash: `PYTHON=python BUILD=build ./scripts/test-families.sh`. CI checks x86-64 (AVX2 and scalar with clang-cl, AVX2 with MSVC) and arm64 (NEON with clang-cl) on every push. Paths are UTF-8 throughout, so model paths with any characters work.
 
 ## Use
 

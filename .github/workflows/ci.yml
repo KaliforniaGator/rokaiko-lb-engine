@@ -28,11 +28,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: x86-64 AVX2,       runner: ubuntu-24.04,     flags: "-DLB_BLAS=builtin" }
-          - { name: x86-64 scalar,     runner: ubuntu-24.04,     flags: "-DLB_BLAS=builtin -DLB_X86_AVX2=OFF" }
-          - { name: x86-64 OpenBLAS,   runner: ubuntu-24.04,     flags: "-DLB_BLAS=openblas" }
-          - { name: arm64 NEON,        runner: ubuntu-24.04-arm, flags: "-DLB_BLAS=builtin" }
-          - { name: arm64 OpenBLAS,    runner: ubuntu-24.04-arm, flags: "-DLB_BLAS=openblas" }
+          - { name: x86-64 AVX2,       runner: ubuntu-24.04,     simd: avx2,   flags: "-DLB_BLAS=builtin" }
+          - { name: x86-64 scalar,     runner: ubuntu-24.04,     simd: scalar, flags: "-DLB_BLAS=builtin -DLB_X86_AVX2=OFF" }
+          - { name: x86-64 OpenBLAS,   runner: ubuntu-24.04,     simd: avx2,   flags: "-DLB_BLAS=openblas" }
+          - { name: arm64 NEON,        runner: ubuntu-24.04-arm, simd: neon,   flags: "-DLB_BLAS=builtin" }
+          - { name: arm64 OpenBLAS,    runner: ubuntu-24.04-arm, simd: neon,   flags: "-DLB_BLAS=openblas" }
     steps:
       - uses: actions/checkout@v4
 
@@ -48,7 +48,9 @@ jobs:
         run: cmake --build build -j "$(nproc)"
 
       - name: Unit tests
-        run: ctest --test-dir build --output-on-failure
+        env:
+          LB_EXPECT_SIMD: ${{ matrix.simd }}
+        run: ctest --test-dir build --output-on-failure -V -R lb_kernels && ctest --test-dir build --output-on-failure
 
       - name: Family checks against the float64 reference
         run: BUILD=build ./scripts/test-families.sh
@@ -61,10 +63,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: x86-64 AVX2 clang-cl,   runner: windows-2025,   arch: x64,   cc: clang-cl, flags: "" }
-          - { name: x86-64 scalar clang-cl, runner: windows-2025,   arch: x64,   cc: clang-cl, flags: "-DLB_X86_AVX2=OFF" }
-          - { name: x86-64 AVX2 MSVC,       runner: windows-2025,   arch: x64,   cc: cl,       flags: "" }
-          - { name: arm64 NEON clang-cl,    runner: windows-11-arm, arch: arm64, cc: clang-cl, flags: "" }
+          - { name: x86-64 AVX2 clang-cl,   runner: windows-2025,   arch: x64,   cc: clang-cl, simd: avx2,   flags: "" }
+          - { name: x86-64 scalar clang-cl, runner: windows-2025,   arch: x64,   cc: clang-cl, simd: scalar, flags: "-DLB_X86_AVX2=OFF" }
+          - { name: x86-64 AVX2 MSVC,       runner: windows-2025,   arch: x64,   cc: cl,       simd: avx2,   flags: "" }
+          - { name: arm64 NEON clang-cl,    runner: windows-11-arm, arch: arm64, cc: clang-cl, simd: neon,   flags: "" }
     steps:
       - uses: actions/checkout@v4
 
@@ -104,7 +106,9 @@ jobs:
         run: cmake --build build
 
       - name: Unit tests
-        run: ctest --test-dir build --output-on-failure
+        env:
+          LB_EXPECT_SIMD: ${{ matrix.simd }}
+        run: ctest --test-dir build --output-on-failure -V -R lb_kernels && ctest --test-dir build --output-on-failure
 
       - name: Family checks against the float64 reference
         shell: bash

@@ -3,6 +3,7 @@
 // Kernel tests for the LittleBit CPU engine: optimized paths against scalar oracles.
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -30,6 +31,12 @@ double max_rel(const std::vector<float> & a, const std::vector<float> & b) {
 }  // namespace
 
 int main() {
+    // CI sets LB_EXPECT_SIMD, so a build that silently fell back to the scalar kernels fails.
+    std::printf("kernels: simd %s, gemm %s\n", simd_name(), gemm_name());
+    if (const char * want = std::getenv("LB_EXPECT_SIMD"); want != nullptr && std::strcmp(want, simd_name()) != 0) {
+        std::printf("FAIL expected simd %s\n", want);
+        return 1;
+    }
     std::mt19937                          rng(42);
     std::normal_distribution<float>       nd;
     std::uniform_int_distribution<uint32_t> ud;
