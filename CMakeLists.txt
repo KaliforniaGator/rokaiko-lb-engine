@@ -11,8 +11,13 @@
 # pinned release. Turn them off with -DLB_BUILD_TOOLS=OFF.
 cmake_minimum_required(VERSION 3.24)
 
-set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
-set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target architecture")
+# macOS only: elsewhere these must stay unset, because ggml reads
+# CMAKE_OSX_ARCHITECTURES to pick its target CPU (an arm64 value on x86-64
+# Linux built the ARM kernels as well and broke the link).
+if(CMAKE_HOST_APPLE)
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
+  set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "Target architecture")
+endif()
 
 project(rokaiko_lb_engine VERSION 0.1.0 LANGUAGES C CXX)
 
