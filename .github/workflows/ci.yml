@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+#
+# Builds the engine and its tools on Linux and runs the unit tests and the
+# float64 family checks (scripts/test-families.sh) for each CPU variant.
+# Apple Silicon (Metal) is tested locally; Windows joins with LB-9.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86-64 AVX2,       runner: ubuntu-24.04,     flags: "-DLB_BLAS=builtin" }
+          - { name: x86-64 scalar,     runner: ubuntu-24.04,     flags: "-DLB_BLAS=builtin -DLB_X86_AVX2=OFF" }
+          - { name: x86-64 OpenBLAS,   runner: ubuntu-24.04,     flags: "-DLB_BLAS=openblas" }
+          - { name: arm64 NEON,        runner: ubuntu-24.04-arm, flags: "-DLB_BLAS=builtin" }
+          - { name: arm64 OpenBLAS,    runner: ubuntu-24.04-arm, flags: "-DLB_BLAS=openblas" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake g++ python3-numpy libopenblas-dev
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.flags }}
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Family checks against the float64 reference
+        run: BUILD=build ./scripts/test-families.sh
