@@ -5,9 +5,9 @@
 # engine runs, against the float64 reference (scripts/ref_forward.py).
 # No downloads; random weights from scripts/make_synthetic.py. About 1 min.
 #   ./scripts/test-littlebit-families.sh
-# For each variant: CPU from safetensors, then the converted GGUF on CPU and on
+# For each variant: CPU from safetensors, then the converted GGUF on CPU, on
 # Metal (float32 simdgroup prefill at the strict tolerance, and tensor-unit
-# prefill where the GPU has it). These prove the arithmetic only; a family is
+# prefill where the GPU has it) and on Vulkan where the build and a device have it. These prove the arithmetic only; a family is
 # "supported" once a trained checkpoint of it also passes (docs/LITTLEBIT.md, LB-7).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,6 +21,7 @@ PROMPT="1,17,250,3,99,512,7,8,640,11,42,980,13,77,5,321,600,2,9,404"  # 20 token
 fail=0
 TENSOR=0
 METAL=0
+VULKAN=0
 run_check() {  # label, model, ref_dir, extra env..., checks dump against the reference
   local label="$1" model="$2" dir="$3"; shift 3
   if ! env "$@" "$RUN" --model "$model" --vocab none --tokens "$PROMPT" --greedy 16 --dump "$TMP/d.json" \
@@ -42,6 +43,10 @@ variant() {  # name, make_synthetic args...
   "$CONVERT" "$dir" "$dir/m.gguf" --no-tokenizer --embd-type bf16 --output-type bf16 >"$TMP/conv.log" 2>&1 \
     || { echo "  convert: FAIL"; tail -3 "$TMP/conv.log"; fail=1; return; }
   BACKEND=cpu run_check "cpu gguf" "$dir/m.gguf" "$dir"
+  if [ "$VULKAN" = 1 ]; then
+    BACKEND=vulkan run_check "vulkan gguf" "$dir/m.gguf" "$dir"
+    BACKEND=vulkan run_check "vulkan safetensors" "$dir/model.safetensors" "$dir"
+  fi
   [ "$METAL" = 1 ] || return 0
   BACKEND=metal run_check "metal gguf, simdgroup prefill" "$dir/m.gguf" "$dir" ROKAIKO_LB_PREFILL=simdgroup
   BACKEND=metal run_check "metal gguf, signmask decode" "$dir/m.gguf" "$dir" ROKAIKO_LB_PREFILL=simdgroup ROKAIKO_LB_DECODE=signmask
@@ -54,7 +59,11 @@ variant() {  # name, make_synthetic args...
 "$CONVERT" "$PROBE_DIR" "$PROBE_DIR/m.gguf" --no-tokenizer --embd-type bf16 --output-type bf16 >/dev/null 2>&1
 PROBE="$("$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend metal 2>&1)" && METAL=1
 [[ "$PROBE" == *"prefill kernels tensor"* ]] && TENSOR=1
-[ "$METAL" = 1 ] || echo "(no Metal backend in this build: CPU checks only)"
+[ "$METAL" = 1 ] || echo "(no Metal backend in this build)"
+VK_PROBE="$("$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend vulkan 2>&1)" && VULKAN=1
+if [ "$VULKAN" = 1 ]; then echo "(Vulkan: $(grep -o 'prefill kernels .* loaded' <<<"$VK_PROBE" | sed 's/prefill kernels //; s/ loaded//'))"
+elif [ -n "${REQUIRE_VULKAN:-}" ]; then echo "Vulkan required but unavailable:"; tail -2 <<<"$VK_PROBE"; exit 1
+else echo "(no Vulkan backend or device: skipped)"; fi
 
 variant qwen3            --family qwen3
 variant qwen3-tied       --family qwen3 --tied

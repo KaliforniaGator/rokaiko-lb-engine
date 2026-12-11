@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// RMSNorm of one row per workgroup: Y[r * y_stride + i] = X[r * x_stride + i] * inv * W[i].
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define NT 1u
+#include "reduce.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC {
+    FBuf X; FBuf W; FBuf Y;
+    uint d, x_stride, y_stride;
+    float eps;
+} pc;
+
+void main() {
+    const uint r = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    float acc[1];
+    acc[0] = 0.0;
+    for (uint i = tid; i < pc.d; i += 64u) {
+        const float x = pc.X.v[r * pc.x_stride + i];
+        acc[0] += x * x;
+    }
+    reduce_nt(acc, tid);
+    const float inv = 1.0 / sqrt(red[0] / float(pc.d) + pc.eps);
+    for (uint i = tid; i < pc.d; i += 64u) pc.Y.v[r * pc.y_stride + i] = pc.X.v[r * pc.x_stride + i] * inv * pc.W.v[i];
+}

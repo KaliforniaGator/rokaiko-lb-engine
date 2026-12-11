@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Optional per-head RMSNorm (qwen3 q/k norms), then rotate-half RoPE at position
+// pos0 + token. One workgroup per (head, token); head_dim D <= 128, even.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#define NT 1u
+#include "reduce.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC {
+    FBuf X; FBuf W; FBuf cos_t; FBuf sin_t;
+    uint heads, stride, pos0, D, norm;
+    float eps;
+} pc;
+
+void main() {
+    const uint hh = gl_WorkGroupID.x, i = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x, half_d = pc.D / 2u;
+    const uint o = i * pc.stride + hh * pc.D;
+    float a = 0.0, b = 0.0;
+    if (tid < half_d) {
+        a = pc.X.v[o + tid];
+        b = pc.X.v[o + tid + half_d];
+    }
+    if (pc.norm != 0u) {
+        float acc[1];
+        acc[0] = a * a + b * b;
+        reduce_nt(acc, tid);
+        const float inv = 1.0 / sqrt(red[0] / float(pc.D) + pc.eps);
+        if (tid < half_d) {
+            a = a * inv * pc.W.v[tid];
+            b = b * inv * pc.W.v[tid + half_d];
+        }
+    }
+    if (tid < half_d) {
+        const uint  t = (pc.pos0 + i) * half_d + tid;
+        const float c = pc.cos_t.v[t], s = pc.sin_t.v[t];
+        pc.X.v[o + tid]          = a * c - b * s;
+        pc.X.v[o + tid + half_d] = b * c + a * s;
+    }
+}

@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// G = silu(G) * U over rows of d values; grid x covers d in 256s, y is the token.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant, std430) uniform PC {
+    FBuf G; FBuf U;
+    uint d;
+} pc;
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x, i = gl_WorkGroupID.y;
+    if (j >= pc.d) return;
+    const uint  o = i * pc.d + j;
+    const float g = pc.G.v[o];
+    pc.G.v[o] = g / (1.0 + exp(-g)) * pc.U.v[o];
+}

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
-// rokaiko-lb-run: drive the LittleBit engine (LB-1 CPU reference, LB-2 Metal).
+// rokaiko-lb-run: drive the LittleBit engine (LB-1 CPU reference, LB-2 Metal, LB-9 Vulkan).
 //
-//   rokaiko-lb-run --model model.gguf [--backend metal|cpu]
-//   rokaiko-lb-run --model model.safetensors --vocab vocab.gguf [--backend metal|cpu]
+//   rokaiko-lb-run --model model.gguf [--backend metal|vulkan|cpu]
+//   rokaiko-lb-run --model model.safetensors --vocab vocab.gguf [--backend metal|vulkan|cpu]
 //       (--chat TEXT | --text TEXT | --tokens 1,2,3)
 //       [--greedy N] [--dump out.json] [--threads T] [--ctx C]
 //   rokaiko-lb-run --model ... --vocab ... --ppl wiki.test.raw [--ctx 2048] [--chunks K]
@@ -23,7 +23,8 @@
 // paging the mapped weights in), then per repetition the prefill and a fixed
 // 128-token greedy decode, plus resident and footprint memory at the end.
 // --prompt-file reads the chat message from a file.
-// The default backend is metal; --threads applies to the CPU backend and to
+// The default backend is metal where built, else cpu; vulkan needs a build with
+// LB_VULKAN and a Vulkan 1.2 device. --threads applies to the CPU backend and to
 // the perplexity log-softmax loop.
 // --model takes a LittleBit GGUF (docs/LITTLEBIT-GGUF.md) or an HF LittleBit
 // safetensors file. Tokenization and the chat template come from llama.cpp,
@@ -64,6 +65,9 @@
 #include "lb_platform.hpp"
 #if defined(LB_HAVE_METAL)
 #include "lb_metal.hpp"
+#endif
+#if defined(LB_HAVE_VULKAN)
+#include "lb_vulkan.hpp"
 #endif
 #include "lb_model.hpp"
 #include "llama.h"
@@ -113,19 +117,24 @@ std::unique_ptr<Engine> load_engine(const std::string & backend, const std::stri
     if (backend == "cpu") return Model::load(path, threads, ctx, err);
 #if defined(LB_HAVE_METAL)
     if (backend == "metal") return MetalModel::load(path, ctx, err);
-    err = "unknown backend " + backend + " (metal or cpu)";
-#else
-    (void) ctx;
-    err = backend == "metal" ? std::string("this build has no Metal backend; use --backend cpu")
-                             : "unknown backend " + backend + " (cpu)";
 #endif
+#if defined(LB_HAVE_VULKAN)
+    if (backend == "vulkan") return VulkanModel::load(path, ctx, err);
+#endif
+    (void) ctx;
+    if (backend == "metal" || backend == "vulkan") err = "this build has no " + backend + " backend";
+    else err = "unknown backend " + backend + " (metal, vulkan or cpu)";
     return nullptr;
 }
 
-// "tensor" or "simdgroup" for Metal; for the CPU backend, its SIMD and GEMM ("cpu neon/accelerate").
+// "tensor" or "simdgroup" for Metal; the device for Vulkan; for the CPU backend,
+// its SIMD and GEMM ("cpu neon/accelerate").
 const char * prefill_kernels(Engine * e) {
 #if defined(LB_HAVE_METAL)
     if (auto * mm = dynamic_cast<MetalModel *>(e)) return mm->prefill_kernels();
+#endif
+#if defined(LB_HAVE_VULKAN)
+    if (auto * vm = dynamic_cast<VulkanModel *>(e)) return vm->device_name().c_str();
 #endif
     (void) e;
     static const std::string cpu = std::string("cpu ") + simd_name() + "/" + gemm_name();
@@ -478,6 +487,9 @@ int main(int argc, char ** argv) {
                     {"phys_footprint_bytes", mem.second}};
 #if defined(LB_HAVE_METAL)
         if (auto * mm = dynamic_cast<MetalModel *>(model.get())) out["metal_allocated_bytes"] = mm->allocated_bytes();
+#endif
+#if defined(LB_HAVE_VULKAN)
+        if (auto * vm = dynamic_cast<VulkanModel *>(model.get())) out["vulkan_allocated_bytes"] = vm->allocated_bytes();
 #endif
         out["prefill_kernels"] = prefill_kernels(model.get());
         out["cpu_simd"]        = simd_name();

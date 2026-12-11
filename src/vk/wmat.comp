@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Y[i * y_stride + m] = sum_k X[i * x_stride + k] * W(m, k) for an embedding-shaped
+// matrix of type WTYPE (lm_head), NT tokens at a time. K % 32 == 0 (% 256 for
+// Q4_K and Q6_K). A workgroup computes RW rows, each subgroup some of them; lanes
+// stride over the row's 32-value groups and subgroupAdd finishes the sums.
+// Rows: (gl_WorkGroupID.x + 32768 * gl_WorkGroupID.z) * RW (grids are limited to 65535 per axis).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#include "quant.glsl"
+#ifndef NT
+#error NT must be defined
+#endif
+#define RW 8u
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer VBuf { vec4 v[]; };
+layout(push_constant, std430) uniform PC {
+    UBuf W; VBuf X; FBuf Y;
+    uint M, K, n, x_stride, y_stride;
+} pc;
+
+void main() {
+    const uint nsg = gl_NumSubgroups, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint rps = max(1u, RW / nsg);
+    const uint mb  = (gl_WorkGroupID.x + 32768u * gl_WorkGroupID.z) * RW + sg * rps;
+    if (sg * rps >= RW || mb >= pc.M) return;  // uniform within the subgroup
+    const uint t0 = gl_WorkGroupID.y * NT, rb = row_bytes(pc.K);
+    for (uint r = 0u; r < rps; r++) {
+        const uint m = mb + r;
+        if (m >= pc.M) break;
+        float acc[NT];
+        for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+        for (uint c = lane; c < pc.K / 32u; c += gl_SubgroupSize) {
+            float v[32];
+            deq32(pc.W, m * rb, c, v);
+            for (uint t = 0u; t < NT; t++)
+                if (t0 + t < pc.n) {
+                    const uint x4 = ((t0 + t) * pc.x_stride) / 4u + 8u * c;
+                    vec4       s  = vec4(0.0);
+                    for (uint j = 0u; j < 8u; j++)
+                        s += pc.X.v[x4 + j] * vec4(v[4u * j], v[4u * j + 1u], v[4u * j + 2u], v[4u * j + 3u]);
+                    acc[t] += (s.x + s.y) + (s.z + s.w);
+                }
+        }
+        for (uint t = 0u; t < NT; t++) {
+            const float s = subgroupAdd(acc[t]);
+            if (subgroupElect() && t0 + t < pc.n) pc.Y.v[(t0 + t) * pc.y_stride + m] = s;
+        }
+    }
+}

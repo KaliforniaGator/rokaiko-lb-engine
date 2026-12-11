@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Vulkan kernels against the CPU kernels (LB-9). No model needed. Without a
+// Vulkan device the test is skipped (exit 0) unless LB_REQUIRE_VULKAN is set.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "lb_kernels.hpp"
+#include "lb_quant.hpp"
+#include "lb_vulkan.hpp"
+
+using namespace rokaiko::lb;
+
+namespace {
+int failures = 0;
+
+// Max |a - b| relative to max |b|.
+double rel_err(const std::vector<float> & a, const std::vector<float> & b) {
+    double num = 0, den = 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        num = std::max(num, std::fabs(static_cast<double>(a[i]) - b[i]));
+        den = std::max(den, std::fabs(static_cast<double>(b[i])));
+    }
+    return den > 0 ? num / den : num;
+}
+
+void check(bool ok, const std::string & what, double err) {
+    std::printf("%s %s (rel %.1e)\n", ok ? "ok  " : "FAIL", what.c_str(), err);
+    if (!ok) failures++;
+}
+
+uint16_t f32_to_fp16(float f) {  // small normal values only
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t s = (u >> 16) & 0x8000u;
+    const int      e = static_cast<int>((u >> 23) & 0xff) - 127 + 15;
+    return static_cast<uint16_t>(s | static_cast<uint32_t>(e) << 10 | ((u >> 13) & 0x3ffu));
+}
+
+// Random blocks with finite scales: every byte random, then each block's fp16 scale fields set.
+std::vector<uint8_t> random_matrix(WType t, int rows, int cols, std::mt19937 & rng) {
+    std::vector<uint8_t>                 b(static_cast<size_t>(rows) * wtype_row_bytes(t, cols));
+    std::uniform_int_distribution<int>   byte(0, 255);
+    std::uniform_real_distribution<float> sc(0.002f, 0.05f);
+    for (auto & x : b) x = static_cast<uint8_t>(byte(rng));
+    const int bb = wtype_block_bytes(t);
+    auto      put = [&](size_t off, float v) {
+        const uint16_t h = f32_to_fp16(v);
+        b[off]           = static_cast<uint8_t>(h & 0xff);
+        b[off + 1]       = static_cast<uint8_t>(h >> 8);
+    };
+    if (t == WType::BF16) {  // random bf16 values with a bounded exponent
+        for (size_t i = 0; i < b.size(); i += 2) b[i + 1] = static_cast<uint8_t>((b[i + 1] & 0x80) | 0x3c | (b[i + 1] & 1));
+        return b;
+    }
+    for (size_t off = 0; off < b.size(); off += bb) {
+        if (t == WType::Q8_0) put(off, sc(rng));
+        if (t == WType::Q4_K) {
+            put(off, sc(rng));
+            put(off + 2, sc(rng));
+        }
+        if (t == WType::Q6_K) put(off + 208, sc(rng));
+    }
+    return b;
+}
+
+std::vector<float> randv(size_t n, std::mt19937 & rng) {
+    std::normal_distribution<float> nd;
+    std::vector<float>              v(n);
+    for (auto & x : v) x = nd(rng);
+    return v;
+}
+}  // namespace
+
+int main() {
+    std::string err;
+    auto        vk = VulkanKernels::create(err);
+    if (!vk) {
+        std::printf("no Vulkan device: %s\n", err.c_str());
+        const char * req = std::getenv("LB_REQUIRE_VULKAN");
+        return req && req[0] ? 1 : 0;
+    }
+    std::printf("device: %s\n", vk->device_name().c_str());
+    std::mt19937 rng(7);
+    ThreadPool   pool(4);
+
+    // Stage 1 and stage 2 against binary_matmul_naive, at decode and prefill batch sizes.
+    for (int n : {1, 3, 8, 21})
+        for (int K : {64, 1024})
+            for (int M : {48, 200}) {
+                const int             words = K / 32;
+                std::vector<uint32_t> S(static_cast<size_t>(M) * words);
+                for (auto & w : S) w = rng();
+                const auto A = randv(static_cast<size_t>(n) * K, rng), sc = randv(K, rng), so = randv(M, rng);
+                std::vector<float> got(static_cast<size_t>(n) * M), a(A.size()), want(got.size());
+                vk->stage1(A.data(), n, K, S.data(), M, words, K, sc.data(), so.data(), got.data());
+                for (int i = 0; i < n; i++)
+                    for (int k = 0; k < K; k++) a[static_cast<size_t>(i) * K + k] = A[static_cast<size_t>(i) * K + k] * sc[k];
+                binary_matmul_naive(a.data(), n, S.data(), M, words, want.data());
+                for (int i = 0; i < n; i++)
+                    for (int m = 0; m < M; m++) want[static_cast<size_t>(i) * M + m] *= so[m];
+                const double e = rel_err(got, want);
+                check(e < 1e-5, "stage1 n=" + std::to_string(n) + " K=" + std::to_string(K) + " M=" + std::to_string(M), e);
+            }
+    for (int n : {1, 5, 16})
+        for (int K : {37, 96, 300})  // K need not be a multiple of 32 in stage 2
+            for (bool acc : {false, true}) {
+                const int M = 72, words = (K + 31) / 32, stride = 32 * words;
+                std::vector<uint32_t> S0(static_cast<size_t>(M) * words), S1(S0.size());
+                for (auto & w : S0) w = rng();
+                for (auto & w : S1) w = rng();
+                const auto A0 = randv(static_cast<size_t>(n) * stride, rng), A1 = randv(A0.size(), rng);
+                const auto so0 = randv(M, rng), so1 = randv(M, rng), init = randv(static_cast<size_t>(n) * M, rng);
+                std::vector<float> got = init, want(init.size()), p0(init.size()), p1(init.size());
+                vk->stage2(A0.data(), A1.data(), n, stride, S0.data(), S1.data(), M, words, K, so0.data(), so1.data(), acc,
+                           got.data());
+                // Columns at or past K are ignored: zero them for the oracle.
+                auto z0 = A0, z1 = A1;
+                for (int i = 0; i < n; i++)
+                    for (int k = K; k < stride; k++) z0[static_cast<size_t>(i) * stride + k] = z1[static_cast<size_t>(i) * stride + k] = 0;
+                binary_matmul_naive(z0.data(), n, S0.data(), M, words, p0.data());
+                binary_matmul_naive(z1.data(), n, S1.data(), M, words, p1.data());
+                for (int i = 0; i < n; i++)
+                    for (int m = 0; m < M; m++) {
+                        const size_t o = static_cast<size_t>(i) * M + m;
+                        want[o]        = so0[m] * p0[o] + so1[m] * p1[o] + (acc ? init[o] : 0.f);
+                    }
+                const double e = rel_err(got, want);
+                check(e < 1e-5, "stage2 n=" + std::to_string(n) + " K=" + std::to_string(K) + (acc ? " acc" : ""), e);
+            }
+
+    // Embedding-shaped matrices of every type: lookup is exact, matmul matches qmat_matmul.
+    for (WType t : {WType::BF16, WType::Q8_0, WType::Q4_K, WType::Q6_K}) {
+        const int  M = 300, K = 512;
+        const auto bytes = random_matrix(t, M, K, rng);
+        QMat       W;
+        W.type = t;
+        W.data = bytes.data();
+        W.rows = M;
+        W.cols = K;
+        const std::vector<int32_t> tok = {0, 299, 17, 17, 150};
+        std::vector<float>         got(tok.size() * K), want(got.size());
+        vk->embed(W, tok.data(), static_cast<int>(tok.size()), got.data());
+        for (size_t i = 0; i < tok.size(); i++) dequant_row(W, tok[i], want.data() + i * K);
+        check(got == want, std::string("embed ") + wtype_name(t) + " exact", rel_err(got, want));
+        for (int n : {1, 9}) {
+            const auto         A = randv(static_cast<size_t>(n) * K, rng);
+            std::vector<float> g(static_cast<size_t>(n) * M), w(g.size());
+            vk->qmat_matmul(A.data(), n, W, g.data());
+            qmat_matmul(pool, A.data(), n, W, w.data());
+            const double e = rel_err(g, w);
+            check(e < 1e-5, std::string("matmul ") + wtype_name(t) + " n=" + std::to_string(n), e);
+        }
+    }
+
+    std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
+    return failures ? 1 : 0;
+}

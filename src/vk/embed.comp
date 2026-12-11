@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Y[t, :] = row tok[t] of W (type WTYPE) as float32. One workgroup per token. E % 32 == 0.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "quant.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC {
+    UBuf W; IBuf tok; FBuf Y;
+    uint E;
+} pc;
+
+void main() {
+    const uint t = gl_WorkGroupID.x, base = uint(pc.tok.v[t]) * row_bytes(pc.E);
+    float v[32];
+    for (uint c = gl_LocalInvocationID.x; c < pc.E / 32u; c += 64u) {
+        deq32(pc.W, base, c, v);
+        for (uint l = 0u; l < 32u; l++) pc.Y.v[t * pc.E + 32u * c + l] = v[l];
+    }
+}

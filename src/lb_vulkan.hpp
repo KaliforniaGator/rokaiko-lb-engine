@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// LittleBit engine on Vulkan (LB-9): the GPU backend for Windows and Linux, the
+// counterpart of the Metal backend. It also runs on macOS through MoltenVK,
+// which is how it is developed; Metal stays the macOS backend.
+//
+// The Vulkan loader is opened at run time (vulkan-1.dll, libvulkan.so.1,
+// libvulkan.1.dylib), so a build with this backend still runs on machines
+// without Vulkan; loading the model then fails with a clear message.
+// Kernels are GLSL compute shaders (src/vk/*.comp) compiled to SPIR-V at build
+// time and embedded in the library. Buffers are passed to them as device
+// addresses in push constants (Vulkan 1.2 bufferDeviceAddress).
+//
+// The CPU engine in lb_model.hpp stays the correctness oracle.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "lb_model.hpp"
+
+namespace rokaiko::lb {
+
+class VulkanModel : public Engine {
+  public:
+    static std::unique_ptr<VulkanModel> load(const std::string & model_path, int max_ctx, std::string & err);
+    ~VulkanModel() override;
+
+    const Config & config() const override;
+    int            max_ctx() const override;
+    const char *   name() const override { return "vulkan"; }
+    void eval(const int32_t * tokens, int n, int pos, bool all_logits, std::vector<float> & logits) override;
+
+    // The GPU in use and its driver, for example "Apple M5 (MoltenVK 1.4.2)".
+    const std::string & device_name() const;
+    // Bytes the backend allocated on the device: weights, KV cache and scratch.
+    size_t allocated_bytes() const;
+
+    struct Impl;
+
+  private:
+    VulkanModel() = default;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Single kernels on host arrays, for tests against the CPU kernels. Each call
+// runs synchronously through the same dispatch code as VulkanModel.
+class VulkanKernels {
+  public:
+    static std::unique_ptr<VulkanKernels> create(std::string & err);
+    ~VulkanKernels();
+
+    const std::string & device_name() const;
+
+    // out[i*M + m] = so[m] * sum_{k<K} A[i*x_stride + k] * sc[k] * S(m, k). K % 32 == 0.
+    void stage1(const float * A, int n, int x_stride, const uint32_t * S, int M, int words, int K, const float * sc,
+                const float * so, float * out);
+
+    // out[i*M + m] (+)= so0[m] * sum_{k<K} A0[i, k] S0(m, k) + so1[m] * sum_{k<K} A1[i, k] S1(m, k).
+    void stage2(const float * A0, const float * A1, int n, int x_stride, const uint32_t * S0, const uint32_t * S1,
+                int M, int words, int K, const float * so0, const float * so1, bool accumulate, float * out);
+
+    // out[i*M + m] = sum_k A[i*K + k] * W(m, k) for an embedding-shaped matrix of any WType.
+    void qmat_matmul(const float * A, int n, const QMat & W, float * out);
+    // out[i, :] = row tok[i] of W as float32.
+    void embed(const QMat & W, const int32_t * tok, int n, float * out);
+
+    struct Impl;
+
+  private:
+    VulkanKernels() = default;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rokaiko::lb

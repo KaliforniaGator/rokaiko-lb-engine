@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Binary (sign) matrix times activations, for NT tokens at a time.
+// STAGE 1, both factorized paths in one dispatch (z = path):
+//   Y_p[i * y_stride + m] = so_p[m] * sum_{k<K} X[i * x_stride + k] * sc_p[k] * S_p(m, k)
+// STAGE 2, both paths summed (columns at or past K are ignored):
+//   Y[i * y_stride + m] (+)= so0[m] * sum_{k<K} X0[i, k] S0(m, k) + so1[m] * sum_{k<K} X1[i, k] S1(m, k)
+// S(m, k) = -1 where bit k of row m is set, else +1.
+// A workgroup computes RW rows; each subgroup takes RW / (number of subgroups)
+// of them, its lanes stride over the row's 32-bit words, and subgroupAdd
+// finishes the sums. One load of 32 activations serves all of a subgroup's rows.
+// Row strides and the X offsets are multiples of 32 floats (16-byte vec4 loads).
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+#ifndef NT
+#error NT must be defined
+#endif
+#define RW 8u
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer VBuf { vec4 v[]; };
+#if STAGE == 1
+layout(push_constant, std430) uniform PC {
+    UBuf S0; UBuf S1; VBuf X; VBuf sc0; VBuf sc1; FBuf so0; FBuf so1; FBuf Y0; FBuf Y1;
+    uint M, words, K, n, x_stride, y_stride;
+} pc;
+#else
+layout(push_constant, std430) uniform PC {
+    UBuf S0; UBuf S1; VBuf X0; VBuf X1; FBuf so0; FBuf so1; FBuf Y;
+    uint M, words, K, n, x_stride, y_stride, accumulate;
+} pc;
+#endif
+
+vec4 flip4(vec4 x, uint nib) {
+    const uvec4 s = (uvec4(nib, nib >> 1, nib >> 2, nib >> 3) & 1u) << 31;
+    return uintBitsToFloat(floatBitsToUint(x) ^ s);
+}
+
+float signed_sum(vec4 v[8], uint bits) {
+    vec4 a = vec4(0.0);
+    for (uint j = 0u; j < 8u; j++) a += flip4(v[j], bits >> (4u * j));
+    return (a.x + a.y) + (a.z + a.w);
+}
+
+// 32 activations from vec4 index x4, zeroed at and past `valid`.
+void load32(VBuf X, uint x4, uint valid, out vec4 v[8]) {
+    for (uint j = 0u; j < 8u; j++) v[j] = X.v[x4 + j];
+    if (valid < 32u)
+        for (uint j = 0u; j < 8u; j++)
+            for (uint c = 0u; c < 4u; c++)
+                if (4u * j + c >= valid) v[j][c] = 0.0;
+}
+
+void main() {
+    const uint nsg = gl_NumSubgroups, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint rps = max(1u, RW / nsg);
+    const uint m0  = gl_WorkGroupID.x * RW + sg * rps;
+    if (sg * rps >= RW || m0 >= pc.M) return;  // uniform within the subgroup
+    const uint t0 = gl_WorkGroupID.y * NT;
+#if STAGE == 1
+    const bool p  = gl_WorkGroupID.z != 0u;
+    UBuf       S  = p ? pc.S1 : pc.S0;
+    VBuf       sc = p ? pc.sc1 : pc.sc0;
+    float      acc[NT][RW];
+#else
+    float acc[NT][RW], acc1[NT][RW];
+#endif
+    for (uint t = 0u; t < NT; t++)
+        for (uint r = 0u; r < RW; r++) {
+            acc[t][r] = 0.0;
+#if STAGE == 2
+            acc1[t][r] = 0.0;
+#endif
+        }
+    for (uint w = lane; w < pc.words; w += gl_SubgroupSize) {
+        const uint valid = min(32u, pc.K - 32u * w);
+#if STAGE == 1
+        uint bits[RW];
+        for (uint r = 0u; r < RW; r++) bits[r] = r < rps && m0 + r < pc.M ? S.v[(m0 + r) * pc.words + w] : 0u;
+        vec4 s4[8];
+        for (uint j = 0u; j < 8u; j++) s4[j] = sc.v[8u * w + j];
+        for (uint t = 0u; t < NT; t++)
+            if (t0 + t < pc.n) {
+                vec4 v[8];
+                load32(pc.X, ((t0 + t) * pc.x_stride) / 4u + 8u * w, valid, v);
+                for (uint j = 0u; j < 8u; j++) v[j] *= s4[j];
+                for (uint r = 0u; r < RW; r++)
+                    if (r < rps) acc[t][r] += signed_sum(v, bits[r]);
+            }
+#else
+        uint b0[RW], b1[RW];
+        for (uint r = 0u; r < RW; r++) {
+            const bool in_ = r < rps && m0 + r < pc.M;
+            b0[r]          = in_ ? pc.S0.v[(m0 + r) * pc.words + w] : 0u;
+            b1[r]          = in_ ? pc.S1.v[(m0 + r) * pc.words + w] : 0u;
+        }
+        for (uint t = 0u; t < NT; t++)
+            if (t0 + t < pc.n) {
+                const uint x4 = ((t0 + t) * pc.x_stride) / 4u + 8u * w;
+                vec4       v[8];
+                load32(pc.X0, x4, valid, v);
+                for (uint r = 0u; r < RW; r++)
+                    if (r < rps) acc[t][r] += signed_sum(v, b0[r]);
+                load32(pc.X1, x4, valid, v);
+                for (uint r = 0u; r < RW; r++)
+                    if (r < rps) acc1[t][r] += signed_sum(v, b1[r]);
+            }
+#endif
+    }
+    for (uint t = 0u; t < NT; t++)
+        for (uint r = 0u; r < RW; r++) {
+            if (r >= rps) break;
+            const uint m = m0 + r;
+#if STAGE == 1
+            const float s = subgroupAdd(acc[t][r]);
+            if (subgroupElect() && t0 + t < pc.n && m < pc.M) {
+                FBuf so = p ? pc.so1 : pc.so0;
+                FBuf Y  = p ? pc.Y1 : pc.Y0;
+                Y.v[(t0 + t) * pc.y_stride + m] = s * so.v[m];
+            }
+#else
+            const float s0 = subgroupAdd(acc[t][r]), s1 = subgroupAdd(acc1[t][r]);
+            if (subgroupElect() && t0 + t < pc.n && m < pc.M) {
+                const uint  o = (t0 + t) * pc.y_stride + m;
+                const float y = s0 * pc.so0.v[m] + s1 * pc.so1.v[m];
+                pc.Y.v[o]     = pc.accumulate != 0u ? pc.Y.v[o] + y : y;
+            }
+#endif
+        }
+}

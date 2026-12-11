@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Causal grouped-query attention for n new tokens at positions pos0.., against
+// the KV cache ([pos][kv_dim]). One workgroup per (head, token): keys in blocks
+// of 64 (one per thread) with an online softmax; each thread owns output
+// dimensions tid and tid + 64. head_dim D <= 128.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC {
+    FBuf Q; FBuf Kc; FBuf Vc; FBuf O;
+    uint pos0, H, Hk, q_stride, kv_dim, D;
+    float scale;
+} pc;
+
+shared float qs[128];
+shared float ps[64];
+shared float mx[64];
+
+void main() {
+    const uint hh = gl_WorkGroupID.x, i = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint kvh = hh / (pc.H / pc.Hk), len = pc.pos0 + i + 1u, koff = kvh * pc.D;
+    for (uint d = tid; d < pc.D; d += 64u) qs[d] = pc.Q.v[i * pc.q_stride + hh * pc.D + d];
+    barrier();
+    float m = -1.0 / 0.0, l = 0.0, acc0 = 0.0, acc1 = 0.0;
+    for (uint j0 = 0u; j0 < len; j0 += 64u) {
+        const uint j = j0 + tid;
+        float      s = -1.0 / 0.0;
+        if (j < len) {
+            s = 0.0;
+            for (uint d = 0u; d < pc.D; d++) s += qs[d] * pc.Kc.v[j * pc.kv_dim + koff + d];
+            s *= pc.scale;
+        }
+        mx[tid] = s;
+        for (uint st = 32u; st > 0u; st >>= 1) {
+            barrier();
+            if (tid < st) mx[tid] = max(mx[tid], mx[tid + st]);
+        }
+        barrier();
+        const float m_new = max(m, mx[0]);
+        ps[tid]           = j < len ? exp(s - m_new) : 0.0;
+        barrier();
+        const float corr = exp(m - m_new);
+        const uint  cnt  = min(64u, len - j0);
+        float       sum = 0.0, a0 = 0.0, a1 = 0.0;
+        for (uint jj = 0u; jj < cnt; jj++) {
+            const float p = ps[jj];
+            const uint  v = (j0 + jj) * pc.kv_dim + koff;
+            sum += p;
+            if (tid < pc.D) a0 += p * pc.Vc.v[v + tid];
+            if (tid + 64u < pc.D) a1 += p * pc.Vc.v[v + tid + 64u];
+        }
+        l    = l * corr + sum;
+        acc0 = acc0 * corr + a0;
+        acc1 = acc1 * corr + a1;
+        m    = m_new;
+        barrier();  // ps and mx are rewritten in the next block
+    }
+    const uint o = i * pc.q_stride + hh * pc.D;
+    if (tid < pc.D) pc.O.v[o + tid] = acc0 / l;
+    if (tid + 64u < pc.D) pc.O.v[o + tid + 64u] = acc1 / l;
+}
