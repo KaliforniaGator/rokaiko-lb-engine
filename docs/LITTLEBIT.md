@@ -310,7 +310,7 @@ For comparison, Qwen3-8B Q4_K_M from llama.cpp is about 5.0 GB, but its quality 
   - A trained Qwen3-0.6B: logits within 3e-5 of the CPU backend.
   - The trained Qwen3-8B (Q4_K embeddings, Q6_K lm_head): the same greedy tokens as CPU and Metal, and WikiText-2 perplexity of 31.6119 at 512 tokens against 31.6113 on Metal.
 - **CI:** the Linux x86-64 and arm64 jobs run the kernel test and the family checks on lavapipe (Mesa's CPU Vulkan driver). The Windows jobs build the backend; hosted runners have no Vulkan driver to run it.
-- **Speed:** on the M5 through MoltenVK, Qwen3-0.6B decodes at about 80 tok/s (Metal: about 310) and Qwen3-8B at about 38 tok/s (Metal: about 86). MoltenVK numbers are only a rough guide, since each barrier is costly there; tuning needs timings on Windows and Linux GPUs, with `ROKAIKO_LB_VULKAN_PROFILE=1`.
+- **Speed:** on the M5 through MoltenVK, Qwen3-0.6B decodes at about 106 tok/s (Metal: about 310) and Qwen3-8B at about 41 tok/s (Metal: about 86), after the fusion below. MoltenVK numbers are only a rough guide, since each barrier is costly there; tuning needs timings on Windows and Linux GPUs, with `ROKAIKO_LB_VULKAN_PROFILE=1`.
 - **Tiled prefill (2026-12-11):** from 16 tokens on, prefill uses tiled kernels instead of the matrix-vector ones:
   - `binmm.comp` (sign stages 1 and 2): 64 rows x 64 tokens per workgroup. Each 32-bit sign word and the matching 32 x 64 activation slice go to shared memory; each thread accumulates 4 rows x 8 tokens with one multiply-add by +-1 per value.
   - `wmm.comp` (lm_head): 64 rows x 32 tokens, rows dequantized into shared memory 32 values at a time.
@@ -326,4 +326,10 @@ For comparison, Qwen3-8B Q4_K_M from llama.cpp is about 5.0 GB, but its quality 
   | Qwen3-8B, 667 tokens | 67 tok/s | 178 tok/s | 562 tok/s |
 
   Metal uses the M5's matrix units for prefill; the Vulkan sign stages run in FP32 at roughly half the GPU's FP32 peak, and they take about three quarters of prefill time.
-- **Next:** cooperative matrices (`VK_KHR_cooperative_matrix`) or packed FP16 for the sign stages where the driver has them, fewer barriers through fusion (RMSNorm into stage 1, SwiGLU into the down projection), and timings on real Windows GPUs.
+- **Kernel fusion (2026-12-11):** a decode layer went from 13 GPU barriers to 10 (Qwen2: 14 to 10).
+  - **RMSNorm in stage 1:** the norm weight is folded into the stage-1 input scales of q, k, v, gate and up when the model loads. Stage 1 then reads the raw residual and computes each token's 1/RMS from the activations it already reads: a subgroup sum in the matrix-vector kernel, a shared-memory sum in the tiled one.
+  - **SwiGLU with gate and up stage 2:** one kernel (`binmv.comp`, STAGE 3) computes a gate row and an up row together and writes silu(gate) x up. It is used below 16 tokens when gate and up have the same shape; prefill keeps the separate SwiGLU kernel, because its cost there is compute, not barriers.
+  - **Qwen2 q/k/v biases in stage 2.**
+
+  The kernel test checks each fused path against the CPU kernels. On Qwen3-8B the logits still match the CPU backend (log-sum-exp within 5.5e-5, same top token at all 398 positions), and perplexity is unchanged. Decode after a short prompt on the M5 through MoltenVK went from about 67 to 106 tok/s on Qwen3-0.6B and from 37.6 to 40.6 tok/s on Qwen3-8B; prefill is unchanged.
+- **Next:** cooperative matrices (`VK_KHR_cooperative_matrix`) or packed FP16 for the sign stages where the driver has them, a split-key attention for long-context decode, and timings on real Windows GPUs.

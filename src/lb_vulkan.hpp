@@ -55,12 +55,20 @@ class VulkanKernels {
     const std::string & device_name() const;
 
     // out[i*M + m] = so[m] * sum_{k<K} A[i*x_stride + k] * sc[k] * S(m, k). K % 32 == 0.
+    // With norm_eps >= 0, A is RMS-normalized per row first (without a weight): A[i, k] / sqrt(mean_k A[i, k]^2 + eps).
     void stage1(const float * A, int n, int x_stride, const uint32_t * S, int M, int words, int K, const float * sc,
-                const float * so, float * out);
+                const float * so, float * out, float norm_eps = -1.0f);
 
     // out[i*M + m] (+)= so0[m] * sum_{k<K} A0[i, k] S0(m, k) + so1[m] * sum_{k<K} A1[i, k] S1(m, k).
+    // With bias, bias[m] is added too.
     void stage2(const float * A0, const float * A1, int n, int x_stride, const uint32_t * S0, const uint32_t * S1,
-                int M, int words, int K, const float * so0, const float * so1, bool accumulate, float * out);
+                int M, int words, int K, const float * so0, const float * so1, bool accumulate, float * out,
+                const float * bias = nullptr);
+
+    // out[i*M + m] = silu(gate) * up, each computed as stage2 without accumulate; n < 16. A, S and so are
+    // ordered gate path 0, gate path 1, up path 0, up path 1.
+    void glu(const float * const A[4], int n, int x_stride, const uint32_t * const S[4], int M, int words, int K,
+             const float * const so[4], float * out);
 
     // out[i*M + m] = sum_k A[i*K + k] * W(m, k) for an embedding-shaped matrix of any WType.
     void qmat_matmul(const float * A, int n, const QMat & W, float * out);

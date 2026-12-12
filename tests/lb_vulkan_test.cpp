@@ -90,35 +90,49 @@ int main() {
     ThreadPool   pool(4);
 
     // Stage 1 and stage 2 against binary_matmul_naive, at decode and prefill batch sizes.
+    // With norm, stage 1 also applies RMSNorm (no weight) to each input row.
     for (int n : {1, 3, 8, 15, 16, 21, 70})  // 16 and up: the tiled kernels
         for (int K : {64, 1024})
-            for (int M : {48, 200}) {
-                const int             words = K / 32;
-                std::vector<uint32_t> S(static_cast<size_t>(M) * words);
-                for (auto & w : S) w = rng();
-                const auto A = randv(static_cast<size_t>(n) * K, rng), sc = randv(K, rng), so = randv(M, rng);
-                std::vector<float> got(static_cast<size_t>(n) * M), a(A.size()), want(got.size());
-                vk->stage1(A.data(), n, K, S.data(), M, words, K, sc.data(), so.data(), got.data());
-                for (int i = 0; i < n; i++)
-                    for (int k = 0; k < K; k++) a[static_cast<size_t>(i) * K + k] = A[static_cast<size_t>(i) * K + k] * sc[k];
-                binary_matmul_naive(a.data(), n, S.data(), M, words, want.data());
-                for (int i = 0; i < n; i++)
-                    for (int m = 0; m < M; m++) want[static_cast<size_t>(i) * M + m] *= so[m];
-                const double e = rel_err(got, want);
-                check(e < 1e-5, "stage1 n=" + std::to_string(n) + " K=" + std::to_string(K) + " M=" + std::to_string(M), e);
-            }
+            for (int M : {48, 200})
+                for (bool norm : {false, true}) {
+                    const int             words = K / 32;
+                    const float           eps   = 1e-6f;
+                    std::vector<uint32_t> S(static_cast<size_t>(M) * words);
+                    for (auto & w : S) w = rng();
+                    auto A = randv(static_cast<size_t>(n) * K, rng);
+                    for (auto & v : A) v *= 3.0f;  // rows far from unit RMS, so a missing norm shows
+                    const auto sc = randv(K, rng), so = randv(M, rng);
+                    std::vector<float> got(static_cast<size_t>(n) * M), a(A.size()), want(got.size());
+                    vk->stage1(A.data(), n, K, S.data(), M, words, K, sc.data(), so.data(), got.data(), norm ? eps : -1.0f);
+                    for (int i = 0; i < n; i++) {
+                        double ss = 0;
+                        for (int k = 0; k < K; k++) ss += static_cast<double>(A[static_cast<size_t>(i) * K + k]) * A[static_cast<size_t>(i) * K + k];
+                        const double inv = norm ? 1.0 / std::sqrt(ss / K + eps) : 1.0;
+                        for (int k = 0; k < K; k++)
+                            a[static_cast<size_t>(i) * K + k] = static_cast<float>(A[static_cast<size_t>(i) * K + k] * inv) * sc[k];
+                    }
+                    binary_matmul_naive(a.data(), n, S.data(), M, words, want.data());
+                    for (int i = 0; i < n; i++)
+                        for (int m = 0; m < M; m++) want[static_cast<size_t>(i) * M + m] *= so[m];
+                    const double e = rel_err(got, want);
+                    check(e < 1e-5, "stage1 n=" + std::to_string(n) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
+                                        (norm ? " norm" : ""),
+                          e);
+                }
     for (int n : {1, 5, 16, 33})
         for (int K : {37, 96, 300})  // K need not be a multiple of 32 in stage 2
-            for (bool acc : {false, true}) {
+            for (int mode : {0, 1, 2}) {  // plain, accumulate, bias
+                const bool acc = mode == 1;
                 const int M = 72, words = (K + 31) / 32, stride = 32 * words;
                 std::vector<uint32_t> S0(static_cast<size_t>(M) * words), S1(S0.size());
                 for (auto & w : S0) w = rng();
                 for (auto & w : S1) w = rng();
                 const auto A0 = randv(static_cast<size_t>(n) * stride, rng), A1 = randv(A0.size(), rng);
-                const auto so0 = randv(M, rng), so1 = randv(M, rng), init = randv(static_cast<size_t>(n) * M, rng);
+                const auto so0 = randv(M, rng), so1 = randv(M, rng), init = randv(static_cast<size_t>(n) * M, rng),
+                           bias = randv(M, rng);
                 std::vector<float> got = init, want(init.size()), p0(init.size()), p1(init.size());
                 vk->stage2(A0.data(), A1.data(), n, stride, S0.data(), S1.data(), M, words, K, so0.data(), so1.data(), acc,
-                           got.data());
+                           got.data(), mode == 2 ? bias.data() : nullptr);
                 // Columns at or past K are ignored: zero them for the oracle.
                 auto z0 = A0, z1 = A1;
                 for (int i = 0; i < n; i++)
@@ -128,11 +142,46 @@ int main() {
                 for (int i = 0; i < n; i++)
                     for (int m = 0; m < M; m++) {
                         const size_t o = static_cast<size_t>(i) * M + m;
-                        want[o]        = so0[m] * p0[o] + so1[m] * p1[o] + (acc ? init[o] : 0.f);
+                        want[o] = so0[m] * p0[o] + so1[m] * p1[o] + (acc ? init[o] : 0.f) + (mode == 2 ? bias[m] : 0.f);
                     }
                 const double e = rel_err(got, want);
-                check(e < 1e-5, "stage2 n=" + std::to_string(n) + " K=" + std::to_string(K) + (acc ? " acc" : ""), e);
+                check(e < 1e-5,
+                      "stage2 n=" + std::to_string(n) + " K=" + std::to_string(K) + (acc ? " acc" : mode == 2 ? " bias" : ""),
+                      e);
             }
+
+    // Gate and up stage 2 with SwiGLU fused, against two stage-2 oracles.
+    for (int n : {1, 4, 9, 15})
+        for (int K : {64, 300}) {
+            const int             M = 136, words = (K + 31) / 32, stride = 32 * words;
+            std::vector<uint32_t> S[4];
+            std::vector<float>    A[4], so[4], z[4], p[4];
+            for (int j = 0; j < 4; j++) {
+                S[j].resize(static_cast<size_t>(M) * words);
+                for (auto & w : S[j]) w = rng();
+                A[j]  = randv(static_cast<size_t>(n) * stride, rng);
+                so[j] = randv(M, rng);
+                for (auto & v : so[j]) v *= 0.05f;  // keep gate values in silu's interesting range
+                z[j] = A[j];
+                for (int i = 0; i < n; i++)
+                    for (int k = K; k < stride; k++) z[j][static_cast<size_t>(i) * stride + k] = 0;
+                p[j].resize(static_cast<size_t>(n) * M);
+                binary_matmul_naive(z[j].data(), n, S[j].data(), M, words, p[j].data());
+            }
+            const float *    Ap[4] = {A[0].data(), A[1].data(), A[2].data(), A[3].data()};
+            const uint32_t * Sp[4] = {S[0].data(), S[1].data(), S[2].data(), S[3].data()};
+            const float *    op[4] = {so[0].data(), so[1].data(), so[2].data(), so[3].data()};
+            std::vector<float> got(static_cast<size_t>(n) * M), want(got.size());
+            vk->glu(Ap, n, stride, Sp, M, words, K, op, got.data());
+            for (int i = 0; i < n; i++)
+                for (int m = 0; m < M; m++) {
+                    const size_t o = static_cast<size_t>(i) * M + m;
+                    const double g = so[0][m] * p[0][o] + so[1][m] * p[1][o], u = so[2][m] * p[2][o] + so[3][m] * p[3][o];
+                    want[o]        = static_cast<float>(g / (1.0 + std::exp(-g)) * u);
+                }
+            const double e = rel_err(got, want);
+            check(e < 1e-5, "glu n=" + std::to_string(n) + " K=" + std::to_string(K), e);
+        }
 
     // Embedding-shaped matrices of every type: lookup is exact, matmul matches qmat_matmul.
     for (WType t : {WType::BF16, WType::Q8_0, WType::Q4_K, WType::Q6_K}) {

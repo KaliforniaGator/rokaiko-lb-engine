@@ -103,11 +103,16 @@ inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
 struct PcStage1 {
     uint64_t S0, S1, X, sc0, sc1, so0, so1, Y0, Y1;
-    uint32_t M, words, K, n, x_stride, y_stride;
+    uint32_t M, words, K, n, x_stride, y_stride, norm;
+    float    eps;
 };
 struct PcStage2 {
-    uint64_t S0, S1, X0, X1, so0, so1, Y;
-    uint32_t M, words, K, n, x_stride, y_stride, accumulate;
+    uint64_t S0, S1, X0, X1, so0, so1, Y, bias;
+    uint32_t M, words, K, n, x_stride, y_stride, accumulate, has_bias;
+};
+struct PcGlu {  // stage 2 of a gate and an up layer, SwiGLU fused in
+    uint64_t Sg0, Sg1, Su0, Su1, Xg0, Xg1, Xu0, Xu1, sog0, sog1, sou0, sou1, Y;
+    uint32_t M, words, K, n, x_stride, y_stride;
 };
 struct PcWmat {
     uint64_t W, X, Y;
@@ -121,10 +126,6 @@ struct PcRms {
     uint64_t X, W, Y;
     uint32_t d, x_stride, y_stride;
     float    eps;
-};
-struct PcBias {
-    uint64_t X, B;
-    uint32_t d, stride;
 };
 struct PcSwiglu {
     uint64_t G, U;
@@ -146,7 +147,8 @@ struct PcAttnPrefill {
     float    scale;
 };
 constexpr uint32_t kPushBytes = 128;
-static_assert(sizeof(PcStage1) <= kPushBytes && sizeof(PcStage2) <= kPushBytes && sizeof(PcAttn) <= kPushBytes &&
+static_assert(sizeof(PcStage1) <= kPushBytes && sizeof(PcStage2) <= kPushBytes && sizeof(PcGlu) <= kPushBytes &&
+                  sizeof(PcAttn) <= kPushBytes &&
                   sizeof(PcRope) <= kPushBytes && sizeof(PcAttnPrefill) <= kPushBytes,
               "push constants exceed the guaranteed 128 bytes");
 
@@ -595,6 +597,11 @@ struct Ctx {
         const uint32_t nt = tok_tile(a.n);
         dispatch("stage2_" + std::to_string(nt), a, ceil_div(a.M, kRowsPerGroup), ceil_div(a.n, nt), 1, sync);
     }
+    void glu(const PcGlu & a, bool sync = true) const {  // matrix-vector sizes only (n < kTiledMinTokens)
+        if (a.n >= kTiledMinTokens) throw std::runtime_error("glu: batch too large");
+        const uint32_t nt = tok_tile(a.n);
+        dispatch("glu_" + std::to_string(nt), a, ceil_div(a.M, kRowsPerGroup), ceil_div(a.n, nt), 1, sync);
+    }
     void wmat(WType t, const PcWmat & a) const {
         if (a.K % 32 || a.K % static_cast<uint32_t>(wtype_block(t)))
             throw std::runtime_error("matrix rows do not fit the block size");
@@ -671,32 +678,42 @@ struct Lin {
 // scratch (t0, t1: n rows of 32 * u_words floats each). Several layers that read
 // the same input record their stage 1 together, then their stage 2 together,
 // with one barrier after each group.
+// norm: X is the un-normalized residual, and RMSNorm runs inside stage 1 (the
+// layer's input scales carry the norm weight, see glin). bias: added in stage 2.
 struct LinCall {
     const Lin *     L = nullptr;
-    VkDeviceAddress X = 0, Y = 0, t0 = 0, t1 = 0;
+    VkDeviceAddress X = 0, Y = 0, t0 = 0, t1 = 0, bias = 0;
     uint32_t        x_stride = 0, y_stride = 0;
-    bool            accumulate = false;
+    bool            accumulate = false, norm = false;
 };
 
-void linears(const Ctx & ctx, uint32_t n, std::initializer_list<LinCall> calls) {
+void stage1s(const Ctx & ctx, uint32_t n, float eps, std::initializer_list<LinCall> calls) {
     size_t i = 0;
     for (const LinCall & c : calls) {
         const Lin & L = *c.L;
         ctx.stage1({L.V[0], L.V[1], c.X, L.v2[0], L.v2[1], L.lat[0], L.lat[1], c.t0, c.t1, L.r, L.v_words, L.d_in, n,
-                    c.x_stride, 32 * L.u_words},
-                   ++i == calls.size());
-    }
-    i = 0;
-    for (const LinCall & c : calls) {
-        const Lin & L = *c.L;
-        ctx.stage2({L.U[0], L.U[1], c.t0, c.t1, L.u1[0], L.u1[1], c.Y, L.d_out, L.u_words, L.r, n, 32 * L.u_words,
-                    c.y_stride, c.accumulate ? 1u : 0u},
+                    c.x_stride, 32 * L.u_words, c.norm ? 1u : 0u, eps},
                    ++i == calls.size());
     }
 }
 
+void linears(const Ctx & ctx, uint32_t n, float eps, std::initializer_list<LinCall> calls) {
+    stage1s(ctx, n, eps, calls);
+    size_t i = 0;
+    for (const LinCall & c : calls) {
+        const Lin & L = *c.L;
+        ctx.stage2({L.U[0], L.U[1], c.t0, c.t1, L.u1[0], L.u1[1], c.Y, c.bias ? c.bias : c.t0, L.d_out, L.u_words, L.r,
+                    n, 32 * L.u_words, c.y_stride, c.accumulate ? 1u : 0u, c.bias ? 1u : 0u},
+                   ++i == calls.size());
+    }
+}
+
+bool same_shape(const Lin & a, const Lin & b) {
+    return a.d_out == b.d_out && a.d_in == b.d_in && a.r == b.r && a.u_words == b.u_words && a.v_words == b.v_words;
+}
+
 struct GLayer {
-    VkDeviceAddress attn_norm = 0, ffn_norm = 0, q_norm = 0, k_norm = 0, q_bias = 0, k_bias = 0, v_bias = 0;
+    VkDeviceAddress q_norm = 0, k_norm = 0, q_bias = 0, k_bias = 0, v_bias = 0;
     Lin             q, k, v, o, gate, up, down;
     Buffer          kc, vc;  // [max_ctx][kv_dim]
 };
@@ -773,7 +790,8 @@ std::unique_ptr<VulkanModel> VulkanModel::load(const std::string & model_path, i
             P.insert(P.end(), v.begin(), v.end());
             return static_cast<VkDeviceAddress>(off);  // offset now; base added below
         };
-        auto glin = [&](const LBLinear & L) {
+        // norm: the RMSNorm weight in front of this layer, folded into its stage-1 input scales.
+        auto glin = [&](const LBLinear & L, const std::vector<float> * norm) {
             Lin G;
             G.d_out    = L.d_out;
             G.d_in     = L.d_in;
@@ -786,7 +804,12 @@ std::unique_ptr<VulkanModel> VulkanModel::load(const std::string & model_path, i
             for (int p = 0; p < 2; p++) {
                 G.U[p]   = I.arenas.at(src[p]->U);
                 G.V[p]   = I.arenas.at(src[p]->V);
-                G.v2[p]  = push(src[p]->v2);
+                std::vector<float> v2 = src[p]->v2;
+                if (norm) {
+                    if (norm->size() < L.d_in) throw std::runtime_error("norm weight shorter than the layer input");
+                    for (size_t i = 0; i < std::min<size_t>(v2.size(), L.d_in); i++) v2[i] *= (*norm)[i];
+                }
+                G.v2[p] = push(v2);
                 G.lat[p] = push(src[p]->lat);
                 G.u1[p]  = push(src[p]->u1);
             }
@@ -794,8 +817,6 @@ std::unique_ptr<VulkanModel> VulkanModel::load(const std::string & model_path, i
         };
         for (const Layer & L : I.w->layers) {
             GLayer G;
-            G.attn_norm = push(L.attn_norm);
-            G.ffn_norm  = push(L.ffn_norm);
             if (c.qk_norm) {
                 G.q_norm = push(L.q_norm);
                 G.k_norm = push(L.k_norm);
@@ -805,13 +826,13 @@ std::unique_ptr<VulkanModel> VulkanModel::load(const std::string & model_path, i
                 G.k_bias = push(L.k_bias);
                 G.v_bias = push(L.v_bias);
             }
-            G.q    = glin(L.q);
-            G.k    = glin(L.k);
-            G.v    = glin(L.v);
-            G.o    = glin(L.o);
-            G.gate = glin(L.gate);
-            G.up   = glin(L.up);
-            G.down = glin(L.down);
+            G.q    = glin(L.q, &L.attn_norm);
+            G.k    = glin(L.k, &L.attn_norm);
+            G.v    = glin(L.v, &L.attn_norm);
+            G.o    = glin(L.o, nullptr);
+            G.gate = glin(L.gate, &L.ffn_norm);
+            G.up   = glin(L.up, &L.ffn_norm);
+            G.down = glin(L.down, nullptr);
             I.layers.push_back(std::move(G));
         }
         I.out_norm = push(I.w->out_norm);
@@ -825,8 +846,6 @@ std::unique_ptr<VulkanModel> VulkanModel::load(const std::string & model_path, i
         const VkDeviceAddress base = I.params.addr;
         auto rebase = [&](VkDeviceAddress & a) { a += base; };
         for (GLayer & G : I.layers) {
-            rebase(G.attn_norm);
-            rebase(G.ffn_norm);
             rebase(G.q_norm);  // offset 0 when unused: a valid address the kernels do not read
             rebase(G.k_norm);
             rebase(G.q_bias);
@@ -887,6 +906,7 @@ void VulkanModel::eval(const int32_t * tokens, int n, int pos, bool all_logits, 
         VkDeviceAddress       t[6];
         for (int i = 0; i < 6; i++) t[i] = I.t[i].addr;
         x.embed(I.w->embed.type, {I.embed, I.tok.addr, h, E}, N);
+        const float eps = c.rms_eps;
 
         // A barrier follows the last dispatch of each group; dispatches within a group are independent.
         for (const GLayer & L : I.layers) {
@@ -894,15 +914,11 @@ void VulkanModel::eval(const int32_t * tokens, int n, int pos, bool all_logits, 
             const VkDeviceAddress kc_new = kc + static_cast<VkDeviceAddress>(P0) * kv_dim * 4,
                                   vc_new = vc + static_cast<VkDeviceAddress>(P0) * kv_dim * 4;
 
-            x.dispatch("rms", PcRms{h, L.attn_norm, xn, E, E, E, c.rms_eps}, N);
-            linears(x, N, {{&L.q, xn, q, t[0], t[1], E, q_dim, false},
-                           {&L.k, xn, kc_new, t[2], t[3], E, kv_dim, false},  // straight into the KV cache
-                           {&L.v, xn, vc_new, t[4], t[5], E, kv_dim, false}});
-            if (c.qkv_bias) {
-                x.dispatch("bias", PcBias{q, L.q_bias, q_dim, q_dim}, ceil_div(q_dim, 256), N, 1, false);
-                x.dispatch("bias", PcBias{kc_new, L.k_bias, kv_dim, kv_dim}, ceil_div(kv_dim, 256), N, 1, false);
-                x.dispatch("bias", PcBias{vc_new, L.v_bias, kv_dim, kv_dim}, ceil_div(kv_dim, 256), N);
-            }
+            // RMSNorm runs inside stage 1 and the q/k/v biases inside stage 2.
+            const bool bias = c.qkv_bias;
+            linears(x, N, eps, {{&L.q, h, q, t[0], t[1], bias ? L.q_bias : 0, E, q_dim, false, true},
+                                {&L.k, h, kc_new, t[2], t[3], bias ? L.k_bias : 0, E, kv_dim, false, true},  // into the KV cache
+                                {&L.v, h, vc_new, t[4], t[5], bias ? L.v_bias : 0, E, kv_dim, false, true}});
             const uint32_t norm = c.qk_norm ? 1u : 0u;
             x.dispatch("rope", PcRope{q, L.q_norm, I.cosb.addr, I.sinb.addr, H, q_dim, P0, D, norm, c.rms_eps}, H, N, 1,
                        false);
@@ -913,11 +929,18 @@ void VulkanModel::eval(const int32_t * tokens, int n, int pos, bool all_logits, 
                            ceil_div(N, kAttnQueries));
             else x.dispatch("attn", PcAttn{q, kc, vc, att, P0, H, Hk, q_dim, kv_dim, D, scale}, H, N);
 
-            linears(x, N, {{&L.o, att, h, t[0], t[1], q_dim, E, true}});  // residual add
-            x.dispatch("rms", PcRms{h, L.ffn_norm, xn, E, E, E, c.rms_eps}, N);
-            linears(x, N, {{&L.gate, xn, g, t[0], t[1], E, FF, false}, {&L.up, xn, u, t[2], t[3], E, FF, false}});
-            x.dispatch("swiglu", PcSwiglu{g, u, FF}, ceil_div(FF, 256), N);
-            linears(x, N, {{&L.down, g, h, t[0], t[1], FF, E, true}});  // residual add
+            linears(x, N, eps, {{&L.o, att, h, t[0], t[1], 0, q_dim, E, true}});  // residual add
+            const LinCall gate{&L.gate, h, g, t[0], t[1], 0, E, FF, false, true}, up{&L.up, h, u, t[2], t[3], 0, E, FF, false, true};
+            if (N < kTiledMinTokens && same_shape(L.gate, L.up)) {  // one stage 2 for both, SwiGLU fused in
+                stage1s(x, N, eps, {gate, up});
+                const Lin &G = L.gate, &U = L.up;
+                x.glu({G.U[0], G.U[1], U.U[0], U.U[1], t[0], t[1], t[2], t[3], G.u1[0], G.u1[1], U.u1[0], U.u1[1], g, FF,
+                       G.u_words, G.r, N, 32 * G.u_words, FF});
+            } else {
+                linears(x, N, eps, {gate, up});
+                x.dispatch("swiglu", PcSwiglu{g, u, FF}, ceil_div(FF, 256), N);
+            }
+            linears(x, N, eps, {{&L.down, g, h, t[0], t[1], 0, FF, E, true}});  // residual add
         }
 
         x.dispatch("rms", PcRms{h + static_cast<VkDeviceAddress>(first) * E * 4, I.out_norm, xn, E, E, E, c.rms_eps},
@@ -956,7 +979,7 @@ VulkanKernels::~VulkanKernels() = default;
 const std::string & VulkanKernels::device_name() const { return impl_->ctx.device_name; }
 
 void VulkanKernels::stage1(const float * A, int n, int x_stride, const uint32_t * S, int M, int words, int K,
-                           const float * sc, const float * so, float * out) {
+                           const float * sc, const float * so, float * out, float norm_eps) {
     Impl &       I  = *impl_;
     const size_t yb = static_cast<size_t>(n) * M * 4;
     Buffer a = I.in(A, static_cast<size_t>(n) * x_stride * 4), s = I.in(S, static_cast<size_t>(M) * words * 4),
@@ -965,23 +988,47 @@ void VulkanKernels::stage1(const float * A, int n, int x_stride, const uint32_t 
     I.ctx.run([&] {
         I.ctx.stage1({s.addr, s.addr, a.addr, c.addr, c.addr, o.addr, o.addr, y0.addr, y1.addr,
                       static_cast<uint32_t>(M), static_cast<uint32_t>(words), static_cast<uint32_t>(K),
-                      static_cast<uint32_t>(n), static_cast<uint32_t>(x_stride), static_cast<uint32_t>(M)});
+                      static_cast<uint32_t>(n), static_cast<uint32_t>(x_stride), static_cast<uint32_t>(M),
+                      norm_eps >= 0 ? 1u : 0u, norm_eps});
     });
     std::memcpy(out, y0.map, yb);
 }
 
 void VulkanKernels::stage2(const float * A0, const float * A1, int n, int x_stride, const uint32_t * S0,
                            const uint32_t * S1, int M, int words, int K, const float * so0, const float * so1,
-                           bool accumulate, float * out) {
+                           bool accumulate, float * out, const float * bias) {
     Impl &       I  = *impl_;
     const size_t xb = static_cast<size_t>(n) * x_stride * 4, sb = static_cast<size_t>(M) * words * 4,
                  yb = static_cast<size_t>(n) * M * 4;
     Buffer a0 = I.in(A0, xb), a1 = I.in(A1, xb), s0 = I.in(S0, sb), s1 = I.in(S1, sb),
            o0 = I.in(so0, static_cast<size_t>(M) * 4), o1 = I.in(so1, static_cast<size_t>(M) * 4), y = I.in(out, yb);
+    Buffer b = bias ? I.in(bias, static_cast<size_t>(M) * 4) : Buffer{};
     I.ctx.run([&] {
-        I.ctx.stage2({s0.addr, s1.addr, a0.addr, a1.addr, o0.addr, o1.addr, y.addr, static_cast<uint32_t>(M),
-                      static_cast<uint32_t>(words), static_cast<uint32_t>(K), static_cast<uint32_t>(n),
-                      static_cast<uint32_t>(x_stride), static_cast<uint32_t>(M), accumulate ? 1u : 0u});
+        I.ctx.stage2({s0.addr, s1.addr, a0.addr, a1.addr, o0.addr, o1.addr, y.addr, bias ? b.addr : o0.addr,
+                      static_cast<uint32_t>(M), static_cast<uint32_t>(words), static_cast<uint32_t>(K),
+                      static_cast<uint32_t>(n), static_cast<uint32_t>(x_stride), static_cast<uint32_t>(M),
+                      accumulate ? 1u : 0u, bias ? 1u : 0u});
+    });
+    std::memcpy(out, y.map, yb);
+}
+
+void VulkanKernels::glu(const float * const A[4], int n, int x_stride, const uint32_t * const S[4], int M, int words,
+                        int K, const float * const so[4], float * out) {
+    Impl &       I  = *impl_;
+    const size_t xb = static_cast<size_t>(n) * x_stride * 4, sb = static_cast<size_t>(M) * words * 4,
+                 yb = static_cast<size_t>(n) * M * 4;
+    std::vector<Buffer> a, s, o;
+    for (int i = 0; i < 4; i++) {
+        a.push_back(I.in(A[i], xb));
+        s.push_back(I.in(S[i], sb));
+        o.push_back(I.in(so[i], static_cast<size_t>(M) * 4));
+    }
+    Buffer y = I.out(yb);
+    I.ctx.run([&] {
+        I.ctx.glu({s[0].addr, s[1].addr, s[2].addr, s[3].addr, a[0].addr, a[1].addr, a[2].addr, a[3].addr, o[0].addr,
+                   o[1].addr, o[2].addr, o[3].addr, y.addr, static_cast<uint32_t>(M), static_cast<uint32_t>(words),
+                   static_cast<uint32_t>(K), static_cast<uint32_t>(n), static_cast<uint32_t>(x_stride),
+                   static_cast<uint32_t>(M)});
     });
     std::memcpy(out, y.map, yb);
 }

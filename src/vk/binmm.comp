@@ -14,12 +14,14 @@ layout(local_size_x = 128) in;
 #if STAGE == 1
 layout(push_constant, std430) uniform PC {
     UBuf S0; UBuf S1; FBuf X; FBuf sc0; FBuf sc1; FBuf so0; FBuf so1; FBuf Y0; FBuf Y1;
-    uint M, words, K, n, x_stride, y_stride;
+    uint M, words, K, n, x_stride, y_stride, norm;
+    float eps;
 } pc;
+shared float inv_s[TN];
 #else
 layout(push_constant, std430) uniform PC {
-    UBuf S0; UBuf S1; FBuf X0; FBuf X1; FBuf so0; FBuf so1; FBuf Y;
-    uint M, words, K, n, x_stride, y_stride, accumulate;
+    UBuf S0; UBuf S1; FBuf X0; FBuf X1; FBuf so0; FBuf so1; FBuf Y; FBuf bias;
+    uint M, words, K, n, x_stride, y_stride, accumulate, has_bias;
 } pc;
 shared vec4 xs1[32u * (TN / 4u)];
 shared uint sw1[TM];
@@ -36,6 +38,8 @@ void main() {
     const bool p  = gl_WorkGroupID.z != 0u;
     UBuf       S0 = p ? pc.S1 : pc.S0;
     FBuf       sc = p ? pc.sc1 : pc.sc0;
+    float      ss[16];  // squares of this thread's staged activations, element e (token (tid >> 5) + 4e)
+    for (uint e = 0u; e < 16u; e++) ss[e] = 0.0;
 #else
     UBuf S0 = pc.S0;
     vec4 acc1[8];
@@ -54,7 +58,9 @@ void main() {
             const uint tok = t0 + t, kk = 32u * w + k;
             const bool in_ = tok < pc.n && kk < pc.K;
 #if STAGE == 1
-            xs0[k * 16u + (t >> 2)][t & 3u] = in_ ? pc.X.v[tok * pc.x_stride + kk] * sc.v[kk] : 0.0;
+            const float xv = in_ ? pc.X.v[tok * pc.x_stride + kk] : 0.0;
+            ss[e] += xv * xv;
+            xs0[k * 16u + (t >> 2)][t & 3u] = in_ ? xv * sc.v[kk] : 0.0;
 #else
             xs0[k * 16u + (t >> 2)][t & 3u] = in_ ? pc.X0.v[tok * pc.x_stride + kk] : 0.0;
             xs1[k * 16u + (t >> 2)][t & 3u] = in_ ? pc.X1.v[tok * pc.x_stride + kk] : 0.0;
@@ -91,6 +97,24 @@ void main() {
 #endif
         }
     }
+#if STAGE == 1
+    // Per-token RMSNorm factor: the 32 threads that staged a token's activations hold its squares.
+    barrier();
+    for (uint e = 0u; e < 16u; e++) {
+        const uint idx = tid + 128u * e;
+        xs0[idx >> 2][idx & 3u] = ss[e];  // token idx >> 5, slot idx & 31
+    }
+    barrier();
+    if (tid < TN) {
+        float s = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+            const uint idx = tid * 32u + j;
+            s += xs0[idx >> 2][idx & 3u];
+        }
+        inv_s[tid] = pc.norm != 0u ? 1.0 / sqrt(s / float(pc.K) + pc.eps) : 1.0;
+    }
+    barrier();
+#endif
     for (uint r = 0u; r < 4u; r++) {
         const uint m = m0 + rg * 4u + r;
         if (m >= pc.M) break;
@@ -100,10 +124,11 @@ void main() {
 #if STAGE == 1
             FBuf so = p ? pc.so1 : pc.so0;
             FBuf Y  = p ? pc.Y1 : pc.Y0;
-            Y.v[tok * pc.y_stride + m] = acc0[2u * r + h][cc] * so.v[m];
+            Y.v[tok * pc.y_stride + m] = acc0[2u * r + h][cc] * inv_s[tok - t0] * so.v[m];
 #else
             const uint  o = tok * pc.y_stride + m;
-            const float y = acc0[2u * r + h][cc] * pc.so0.v[m] + acc1[2u * r + h][cc] * pc.so1.v[m];
+            const float y = acc0[2u * r + h][cc] * pc.so0.v[m] + acc1[2u * r + h][cc] * pc.so1.v[m] +
+                            (pc.has_bias != 0u ? pc.bias.v[m] : 0.0);
             pc.Y.v[o]     = pc.accumulate != 0u ? pc.Y.v[o] + y : y;
 #endif
         }
