@@ -134,7 +134,11 @@ const char * prefill_kernels(Engine * e) {
     if (auto * mm = dynamic_cast<MetalModel *>(e)) return mm->prefill_kernels();
 #endif
 #if defined(LB_HAVE_VULKAN)
-    if (auto * vm = dynamic_cast<VulkanModel *>(e)) return vm->device_name().c_str();
+    if (auto * vm = dynamic_cast<VulkanModel *>(e)) {
+        static std::string s;
+        s = "vulkan " + vm->prefill_path() + " on " + vm->device_name();
+        return s.c_str();
+    }
 #endif
     (void) e;
     static const std::string cpu = std::string("cpu ") + simd_name() + "/" + gemm_name();

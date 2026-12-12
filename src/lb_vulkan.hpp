@@ -35,6 +35,10 @@ class VulkanModel : public Engine {
 
     // The GPU in use and its driver, for example "Apple M5 (MoltenVK 1.4.2)".
     const std::string & device_name() const;
+    // How prefill (16 or more tokens) multiplies the sign matrices: "float32 (...)" by
+    // default; "cooperative-matrix f16" with ROKAIKO_LB_VULKAN_COOPMAT=1 on a device with
+    // VK_KHR_cooperative_matrix (opt-in until checked on real GPUs).
+    std::string prefill_path() const;
     // Bytes the backend allocated on the device: weights, KV cache and scratch.
     size_t allocated_bytes() const;
 
@@ -53,6 +57,13 @@ class VulkanKernels {
     ~VulkanKernels();
 
     const std::string & device_name() const;
+    std::string         prefill_path() const;
+    // Prefill sign stages: 0 float32, 1 cooperative matrices (where supported),
+    // 2 the cooperative-matrix kernel with its matrix operations emulated (where
+    // float16 arithmetic is supported). Unsupported modes fall back to 0.
+    bool coopmat_supported() const;
+    bool coopmat_emulation_supported() const;
+    void set_coopmat(int mode);
 
     // out[i*M + m] = so[m] * sum_{k<K} A[i*x_stride + k] * sc[k] * S(m, k). K % 32 == 0.
     // With norm_eps >= 0, A is RMS-normalized per row first (without a weight): A[i, k] / sqrt(mean_k A[i, k]^2 + eps).

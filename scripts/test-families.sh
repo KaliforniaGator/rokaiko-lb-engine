@@ -7,7 +7,8 @@
 #   ./scripts/test-littlebit-families.sh
 # For each variant: CPU from safetensors, then the converted GGUF on CPU, on
 # Metal (float32 simdgroup prefill at the strict tolerance, and tensor-unit
-# prefill where the GPU has it) and on Vulkan where the build and a device have it. These prove the arithmetic only; a family is
+# prefill where the GPU has it) and on Vulkan where the build and a device have it (float32
+# kernels at the strict tolerance, cooperative-matrix prefill where the device has it). These prove the arithmetic only; a family is
 # "supported" once a trained checkpoint of it also passes (docs/LITTLEBIT.md, LB-7).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,6 +23,8 @@ fail=0
 TENSOR=0
 METAL=0
 VULKAN=0
+COOPMAT=0
+COOPMAT_EMU=0
 run_check() {  # label, model, ref_dir, extra env..., checks dump against the reference
   local label="$1" model="$2" dir="$3"; shift 3
   if ! env "$@" "$RUN" --model "$model" --vocab none --tokens "$PROMPT" --greedy 16 --dump "$TMP/d.json" \
@@ -44,8 +47,14 @@ variant() {  # name, make_synthetic args...
     || { echo "  convert: FAIL"; tail -3 "$TMP/conv.log"; fail=1; return; }
   BACKEND=cpu run_check "cpu gguf" "$dir/m.gguf" "$dir"
   if [ "$VULKAN" = 1 ]; then
-    BACKEND=vulkan run_check "vulkan gguf" "$dir/m.gguf" "$dir"
-    BACKEND=vulkan run_check "vulkan safetensors" "$dir/model.safetensors" "$dir"
+    BACKEND=vulkan run_check "vulkan gguf" "$dir/m.gguf" "$dir" ROKAIKO_LB_VULKAN_COOPMAT=0
+    BACKEND=vulkan run_check "vulkan safetensors" "$dir/model.safetensors" "$dir" ROKAIKO_LB_VULKAN_COOPMAT=0
+    if [ "$COOPMAT" = 1 ]; then
+      TOL=2e-2 BACKEND=vulkan run_check "vulkan gguf, cooperative matrix" "$dir/m.gguf" "$dir" ROKAIKO_LB_VULKAN_COOPMAT=1
+    fi
+    if [ "$COOPMAT_EMU" = 1 ]; then
+      TOL=2e-2 BACKEND=vulkan run_check "vulkan gguf, cooperative matrix emulated" "$dir/m.gguf" "$dir" ROKAIKO_LB_VULKAN_COOPMAT=emulate
+    fi
   fi
   [ "$METAL" = 1 ] || return 0
   BACKEND=metal run_check "metal gguf, simdgroup prefill" "$dir/m.gguf" "$dir" ROKAIKO_LB_PREFILL=simdgroup
@@ -61,6 +70,9 @@ PROBE="$("$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend me
 [[ "$PROBE" == *"prefill kernels tensor"* ]] && TENSOR=1
 [ "$METAL" = 1 ] || echo "(no Metal backend in this build)"
 VK_PROBE="$("$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend vulkan 2>&1)" && VULKAN=1
+[[ "$VK_PROBE" == *"ROKAIKO_LB_VULKAN_COOPMAT=1"* ]] && COOPMAT=1
+VK_EMU="$(ROKAIKO_LB_VULKAN_COOPMAT=emulate "$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend vulkan 2>&1 || true)"
+[[ "$VK_EMU" == *"emulated"* ]] && COOPMAT_EMU=1
 if [ "$VULKAN" = 1 ]; then echo "(Vulkan: $(grep -o 'prefill kernels .* loaded' <<<"$VK_PROBE" | sed 's/prefill kernels //; s/ loaded//'))"
 elif [ -n "${REQUIRE_VULKAN:-}" ]; then echo "Vulkan required but unavailable:"; tail -2 <<<"$VK_PROBE"; exit 1
 else echo "(no Vulkan backend or device: skipped)"; fi

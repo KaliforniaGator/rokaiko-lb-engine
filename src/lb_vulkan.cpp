@@ -166,7 +166,7 @@ static_assert(sizeof(PcStage1) <= kPushBytes && sizeof(PcStage2) <= kPushBytes &
 // and wmat.comp) for 1, 4 or 8 tokens at a time (NT). From kTiledMinTokens on,
 // the tiled kernels (binmm.comp, wmm.comp: 64 rows x 32 tokens per workgroup)
 // and the blocked prefill attention (16 queries per workgroup) take over.
-constexpr uint32_t kRowsPerGroup = 8, kTiledMinTokens = 16, kTileRows = 64, kTileTokens = 32, kSignTileTokens = 64, kAttnQueries = 16;
+constexpr uint32_t kRowsPerGroup = 8, kTiledMinTokens = 16, kTileRows = 64, kTileTokens = 32, kSignTileTokens = 64, kCmTileTokens = 32, kAttnQueries = 16;
 inline uint32_t    tok_tile(uint32_t n) { return n == 1 ? 1 : n <= 4 ? 4 : 8; }
 
 // ------------------------------------------------------------------ context
@@ -185,6 +185,10 @@ std::string wname(WType t) {
     return std::to_string(static_cast<uint32_t>(t));  // matches -DWTYPE in CMake
 }
 
+// Prefill sign stages: float32 tiled kernels, cooperative matrices, or the
+// cooperative-matrix kernel with those operations emulated (tests only).
+enum class CmMode { Off, On, Emulate };
+
 struct Ctx {
     Vk                                vk;
     VkInstance                        inst  = VK_NULL_HANDLE;
@@ -200,6 +204,12 @@ struct Ctx {
     VkPhysicalDeviceMemoryProperties  memprops{};
     VkDeviceSize                      max_alloc = 1ull << 30;
     std::string                       device_name;
+    // Cooperative-matrix prefill (binmm_cm.comp). cm_supported: the device has a
+    // suitable configuration; f16: float16 arithmetic, enough for the emulated
+    // variant the tests use; cm: the mode in use.
+    bool                              cm_supported = false, f16 = false;
+    CmMode                            cm = CmMode::Off;
+    std::string                       cm_note;  // why the driver path is off
     std::vector<Buffer>               owned;  // freed in the destructor
     size_t                            allocated = 0;
 
@@ -243,6 +253,77 @@ struct Ctx {
             vk.vkDestroyDevice(dev, nullptr);
         }
         if (inst) vk.vkDestroyInstance(inst, nullptr);
+    }
+
+    // Cooperative matrices for prefill need VK_KHR_cooperative_matrix with a 16x16x16
+    // float16 x float16 -> float32 subgroup configuration in compute shaders,
+    // float16 arithmetic, at most 64-wide subgroups (so 128 threads make at least
+    // two subgroups) and 24 KB of shared memory. ROKAIKO_LB_VULKAN_COOPMAT=0 turns
+    // them off (float32 tiled kernels, exact to float32 rounding).
+    void detect_coopmat(const std::vector<VkExtensionProperties> & dexts, uint32_t subgroup, uint32_t shared_bytes) {
+        cm_supported = false;
+        {
+            VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            VkPhysicalDeviceFeatures2        f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &f12;
+            vk.vkGetPhysicalDeviceFeatures2(phys, &f2);
+            f16 = f12.shaderFloat16;
+        }
+        const char * env = std::getenv("ROKAIKO_LB_VULKAN_COOPMAT");
+        if (env && std::strcmp(env, "emulate") == 0 && f16) cm = CmMode::Emulate;
+        if (!has_ext(dexts, "VK_KHR_cooperative_matrix")) {
+            cm_note = "no VK_KHR_cooperative_matrix";
+            return;
+        }
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        VkPhysicalDeviceVulkan12Features             f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        f12.pNext = &fcm;
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &f12;
+        vk.vkGetPhysicalDeviceFeatures2(phys, &f2);
+        auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
+            vk.vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
+        f16 = f12.shaderFloat16;
+        if (!fcm.cooperativeMatrix || !f12.shaderFloat16 || !props) {
+            cm_note = "cooperative matrices or float16 arithmetic not enabled by the driver";
+            return;
+        }
+        VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2                    p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &cmp;
+        vk.vkGetPhysicalDeviceProperties2(phys, &p2);
+        uint32_t n = 0;
+        props(phys, &n, nullptr);
+        std::vector<VkCooperativeMatrixPropertiesKHR> cfg(n, {VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR});
+        props(phys, &n, cfg.data());
+        bool have = false;
+        for (const auto & c : cfg)
+            have |= c.MSize == 16 && c.NSize == 16 && c.KSize == 16 && c.AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    c.BType == VK_COMPONENT_TYPE_FLOAT16_KHR && c.CType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                    c.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR && c.scope == VK_SCOPE_SUBGROUP_KHR;
+        if (!have || !(cmp.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+            cm_note = "no 16x16x16 float16/float32 cooperative-matrix configuration";
+            return;
+        }
+        if (subgroup > 64 || 128 % subgroup) {
+            cm_note = "subgroup size " + std::to_string(subgroup) + " does not fit the cooperative-matrix kernels";
+            return;
+        }
+        if (shared_bytes < 24 * 1024) {
+            cm_note = "less than 24 KB of shared memory";
+            return;
+        }
+        // Opt-in until checked on real GPUs: no driver available to development has it.
+        cm_supported = true;
+        if (env && std::strcmp(env, "1") == 0) cm = CmMode::On;
+        else if (cm != CmMode::Emulate) cm_note = "cooperative matrices available: ROKAIKO_LB_VULKAN_COOPMAT=1";
+    }
+
+    // The prefill path, for reports.
+    std::string prefill_path() const {
+        if (cm == CmMode::On) return "cooperative-matrix f16";
+        if (cm == CmMode::Emulate) return "cooperative-matrix f16, emulated";
+        return "float32 (" + cm_note + ")";
     }
 
     static bool has_ext(const std::vector<VkExtensionProperties> & exts, const char * name) {
@@ -377,6 +458,8 @@ struct Ctx {
         vk.vkEnumerateDeviceExtensionProperties(phys, nullptr, &ne, dexts.data());
         std::vector<const char *> want_dexts;
         if (has_ext(dexts, "VK_KHR_portability_subset")) want_dexts.push_back("VK_KHR_portability_subset");
+        detect_coopmat(dexts, sgp.subgroupSize, props2.properties.limits.maxComputeSharedMemorySize);
+        if (cm_supported) want_dexts.push_back("VK_KHR_cooperative_matrix");
 
         const float             prio = 1.0f;
         VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -385,6 +468,12 @@ struct Ctx {
         qci.pQueuePriorities = &prio;
         VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         f12.bufferDeviceAddress = VK_TRUE;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR fcm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+        f12.shaderFloat16 = f16 ? VK_TRUE : VK_FALSE;
+        if (cm_supported) {
+            fcm.cooperativeMatrix = VK_TRUE;
+            f12.pNext             = &fcm;
+        }
         VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         dci.pNext                   = &f12;
         dci.queueCreateInfoCount    = 1;
@@ -427,6 +516,12 @@ struct Ctx {
                 ts_period = props2.properties.limits.timestampPeriod;
             }
             for (const LbVkShader & s : kLbVkShaders) {
+                const std::string nm = s.name;
+                auto ends = [&](const char * x) {
+                    const size_t l = std::strlen(x);
+                    return nm.size() > l && nm.compare(nm.size() - l, l, x) == 0;
+                };
+                if ((!cm_supported && ends("_cm")) || (!f16 && ends("_cme"))) continue;
                 VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
                 smi.codeSize = s.bytes;
                 smi.pCode    = s.code;
@@ -596,12 +691,16 @@ struct Ctx {
     // ----------------------------------------------------------- dispatches
 
     void stage1(const PcStage1 & a, bool sync = true) const {
+        if (a.n >= kTiledMinTokens && cm != CmMode::Off)
+            return dispatch(cm == CmMode::On ? "stage1_cm" : "stage1_cme", a, ceil_div(a.M, kTileRows), ceil_div(a.n, kCmTileTokens), 2, sync);
         if (a.n >= kTiledMinTokens)
             return dispatch("stage1_mm", a, ceil_div(a.M, kTileRows), ceil_div(a.n, kSignTileTokens), 2, sync);
         const uint32_t nt = tok_tile(a.n);
         dispatch("stage1_" + std::to_string(nt), a, ceil_div(a.M, kRowsPerGroup), ceil_div(a.n, nt), 2, sync);
     }
     void stage2(const PcStage2 & a, bool sync = true) const {
+        if (a.n >= kTiledMinTokens && cm != CmMode::Off)
+            return dispatch(cm == CmMode::On ? "stage2_cm" : "stage2_cme", a, ceil_div(a.M, kTileRows), ceil_div(a.n, kCmTileTokens), 1, sync);
         if (a.n >= kTiledMinTokens)
             return dispatch("stage2_mm", a, ceil_div(a.M, kTileRows), ceil_div(a.n, kSignTileTokens), 1, sync);
         const uint32_t nt = tok_tile(a.n);
@@ -942,6 +1041,7 @@ VulkanModel::~VulkanModel() = default;
 const Config &      VulkanModel::config() const { return impl_->w->cfg; }
 int                 VulkanModel::max_ctx() const { return impl_->max_ctx; }
 const std::string & VulkanModel::device_name() const { return impl_->ctx.device_name; }
+std::string         VulkanModel::prefill_path() const { return impl_->ctx.prefill_path(); }
 size_t              VulkanModel::allocated_bytes() const { return impl_->ctx.allocated; }
 
 void VulkanModel::eval(const int32_t * tokens, int n, int pos, bool all_logits, std::vector<float> & logits) {
@@ -1030,6 +1130,13 @@ std::unique_ptr<VulkanKernels> VulkanKernels::create(std::string & err) {
 VulkanKernels::~VulkanKernels() = default;
 
 const std::string & VulkanKernels::device_name() const { return impl_->ctx.device_name; }
+std::string         VulkanKernels::prefill_path() const { return impl_->ctx.prefill_path(); }
+bool                VulkanKernels::coopmat_supported() const { return impl_->ctx.cm_supported; }
+bool                VulkanKernels::coopmat_emulation_supported() const { return impl_->ctx.f16; }
+void                VulkanKernels::set_coopmat(int mode) {
+    Ctx & c = impl_->ctx;
+    c.cm    = mode == 1 && c.cm_supported ? CmMode::On : mode == 2 && c.f16 ? CmMode::Emulate : CmMode::Off;
+}
 
 void VulkanKernels::stage1(const float * A, int n, int x_stride, const uint32_t * S, int M, int words, int K,
                            const float * sc, const float * so, float * out, float norm_eps) {

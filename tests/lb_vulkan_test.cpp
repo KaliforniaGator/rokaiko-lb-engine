@@ -85,13 +85,23 @@ int main() {
         const char * req = std::getenv("LB_REQUIRE_VULKAN");
         return req && req[0] ? 1 : 0;
     }
-    std::printf("device: %s\n", vk->device_name().c_str());
+    std::printf("device: %s\nprefill: %s\n", vk->device_name().c_str(), vk->prefill_path().c_str());
+    // The float32 kernels at the strict tolerance; where the device has them, the
+    // cooperative-matrix (float16 input) kernels too, at the tolerance of half precision.
+    // The emulated variant checks everything in that kernel but the driver's matrix operations.
+    std::vector<int> cm_modes = {0};
+    if (vk->coopmat_supported()) cm_modes.push_back(1);
+    if (vk->coopmat_emulation_supported()) cm_modes.push_back(2);
     std::mt19937 rng(7);
     ThreadPool   pool(4);
 
     // Stage 1 and stage 2 against binary_matmul_naive, at decode and prefill batch sizes.
     // With norm, stage 1 also applies RMSNorm (no weight) to each input row.
-    for (int n : {1, 3, 8, 15, 16, 21, 70})  // 16 and up: the tiled kernels
+    for (int cm : cm_modes) {
+    vk->set_coopmat(cm);
+    const double tol = cm ? 2e-3 : 1e-5;
+    const std::string tag = cm == 1 ? " coopmat" : cm == 2 ? " coopmat-emulated" : "";
+    for (int n : cm ? std::vector<int>{16, 21, 70} : std::vector<int>{1, 3, 8, 15, 16, 21, 70})  // 16 and up: tiled
         for (int K : {64, 1024})
             for (int M : {48, 200})
                 for (bool norm : {false, true}) {
@@ -115,11 +125,11 @@ int main() {
                     for (int i = 0; i < n; i++)
                         for (int m = 0; m < M; m++) want[static_cast<size_t>(i) * M + m] *= so[m];
                     const double e = rel_err(got, want);
-                    check(e < 1e-5, "stage1 n=" + std::to_string(n) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
-                                        (norm ? " norm" : ""),
+                    check(e < tol, "stage1 n=" + std::to_string(n) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
+                                       (norm ? " norm" : "") + tag,
                           e);
                 }
-    for (int n : {1, 5, 16, 33})
+    for (int n : cm ? std::vector<int>{16, 33} : std::vector<int>{1, 5, 16, 33})
         for (int K : {37, 96, 300})  // K need not be a multiple of 32 in stage 2
             for (int mode : {0, 1, 2}) {  // plain, accumulate, bias
                 const bool acc = mode == 1;
@@ -145,10 +155,12 @@ int main() {
                         want[o] = so0[m] * p0[o] + so1[m] * p1[o] + (acc ? init[o] : 0.f) + (mode == 2 ? bias[m] : 0.f);
                     }
                 const double e = rel_err(got, want);
-                check(e < 1e-5,
-                      "stage2 n=" + std::to_string(n) + " K=" + std::to_string(K) + (acc ? " acc" : mode == 2 ? " bias" : ""),
+                check(e < tol,
+                      "stage2 n=" + std::to_string(n) + " K=" + std::to_string(K) + (acc ? " acc" : mode == 2 ? " bias" : "") + tag,
                       e);
             }
+    }
+    vk->set_coopmat(0);
 
     // Attention against a float64 reference: split-key decode (one chunk and several), the
     // prefill kernel (16+ tokens) and the fallback (more than 8 query heads per KV head).

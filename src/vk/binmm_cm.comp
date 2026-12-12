@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Sign-matrix stages 1 and 2 for prefill on cooperative-matrix units
+// (VK_KHR_cooperative_matrix, 16x16x16, float16 inputs, float32 accumulation);
+// same contracts as binmm.comp. A workgroup of 128 threads computes 64 rows x
+// 32 tokens. Per 32-bit sign word it expands the 64 x 32 sign tile to float16
+// +-1 (exact) and converts the 32 x 32 activation slice to float16 (stage 1
+// applies the input scale, and with norm the RMS factor, before converting, so
+// raw residual values never meet float16's range). Each subgroup owns some of
+// the eight 16 x 16 output fragments; output scales and biases are applied in
+// float32 after the fragments are stored to shared memory.
+// With CM_EMULATE the three cooperative-matrix operations (load, multiply-add,
+// store) are done in plain GLSL with the extension's defined semantics, so the
+// rest of this kernel can be checked on devices without the extension. Only the
+// tests use that variant.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#ifndef CM_EMULATE
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#define TM 64u
+#define TN 32u
+#define LD 40u  // padded row length of the float16 tiles (32 + 8)
+layout(local_size_x = 128) in;
+#if STAGE == 1
+layout(push_constant, std430) uniform PC {
+    UBuf S0; UBuf S1; FBuf X; FBuf sc0; FBuf sc1; FBuf so0; FBuf so1; FBuf Y0; FBuf Y1;
+    uint M, words, K, n, x_stride, y_stride, norm;
+    float eps;
+} pc;
+shared float inv_s[TN];
+#else
+layout(push_constant, std430) uniform PC {
+    UBuf S0; UBuf S1; FBuf X0; FBuf X1; FBuf so0; FBuf so1; FBuf Y; FBuf bias;
+    uint M, words, K, n, x_stride, y_stride, accumulate, has_bias;
+} pc;
+shared float16_t as1[TM * LD];
+shared float16_t xs1[TN * LD];
+#endif
+shared float16_t as0[TM * LD];  // A: [row][k], row-major
+shared float16_t xs0[TN * LD];  // B: [token][k], i.e. k x token column-major
+shared float     outs[TN * TM];  // [token][row]
+
+#ifdef CM_EMULATE
+// Accumulators live in shared memory in the layout coopMatStore gives outs:
+// path 0 accumulates in outs itself, path 1 in emu1.
+#if STAGE == 2
+shared float emu1[TN * TM];
+#endif
+// acc[f] += A(row block rb, k block kk) x B(k block kk, token block tb), as
+// coopMatLoad RowMajor (A) and ColumnMajor (B) define the operands. The lanes of
+// the subgroup split the fragment's 256 elements.
+#define EMU_MMA(ACC, AS, XS, f, kk)                                                         \
+    {                                                                                      \
+        const uint rb_ = (f) & 3u, tb_ = (f) >> 2;                                         \
+        for (uint e_ = gl_SubgroupInvocationID; e_ < 256u; e_ += gl_SubgroupSize) {        \
+            const uint r_ = e_ >> 4, t_ = e_ & 15u;                                        \
+            float      s_ = 0.0;                                                           \
+            for (uint k_ = 0u; k_ < 16u; k_++)                                             \
+                s_ += float(AS[(rb_ * 16u + r_) * LD + (kk) + k_]) * float(XS[(tb_ * 16u + t_) * LD + (kk) + k_]); \
+            ACC[(tb_ * 16u + t_) * TM + rb_ * 16u + r_] += s_;                             \
+        }                                                                                  \
+    }
+#else
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#endif
+
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, sg = gl_SubgroupID, nsg = gl_NumSubgroups;
+    const uint m0 = gl_WorkGroupID.x * TM, t0 = gl_WorkGroupID.y * TN;
+#if STAGE == 1
+    const bool p  = gl_WorkGroupID.z != 0u;
+    UBuf       S0 = p ? pc.S1 : pc.S0;
+    FBuf       sc = p ? pc.sc1 : pc.sc0;
+    // RMS factor per token first, so activations are normalized before float16.
+    if (tid < TN) inv_s[tid] = 1.0;
+    if (pc.norm != 0u) {
+        const uint t = tid >> 2, part = tid & 3u, tok = t0 + t;  // 4 threads per token
+        float      ss = 0.0;
+        if (tok < pc.n)
+            for (uint k = part; k < pc.K; k += 4u) {
+                const float x = pc.X.v[tok * pc.x_stride + k];
+                ss += x * x;
+            }
+        ss += subgroupShuffleXor(ss, 1u);
+        ss += subgroupShuffleXor(ss, 2u);
+        barrier();
+        if (part == 0u) inv_s[t] = 1.0 / sqrt(ss / float(pc.K) + pc.eps);
+    }
+#else
+    UBuf S0 = pc.S0;
+#endif
+    // Fragments f = sg + nsg * q: row block f & 3, token block f >> 2 (8 in all).
+#ifdef CM_EMULATE
+    for (uint e = tid; e < TN * TM; e += 128u) {
+        outs[e] = 0.0;
+#if STAGE == 2
+        emu1[e] = 0.0;
+#endif
+    }
+#else
+    CM_C acc0[4], acc1[4];
+    for (uint q = 0u; q < 4u; q++) {
+        acc0[q] = CM_C(0.0);
+        acc1[q] = CM_C(0.0);
+    }
+#endif
+    for (uint w = 0u; w < pc.words; w++) {
+        barrier();
+        for (uint e = 0u; e < 16u; e++) {  // 64 x 32 signs
+            const uint idx = tid + 128u * e, r = idx >> 5, k = idx & 31u;
+            const bool in_ = m0 + r < pc.M;
+            const uint b0  = in_ ? (S0.v[(m0 + r) * pc.words + w] >> k) & 1u : 0u;
+            as0[r * LD + k] = b0 != 0u ? float16_t(-1.0) : float16_t(1.0);
+#if STAGE == 2
+            const uint b1  = in_ ? (pc.S1.v[(m0 + r) * pc.words + w] >> k) & 1u : 0u;
+            as1[r * LD + k] = b1 != 0u ? float16_t(-1.0) : float16_t(1.0);
+#endif
+        }
+        for (uint e = 0u; e < 8u; e++) {  // 32 x 32 activations
+            const uint idx = tid + 128u * e, t = idx >> 5, k = idx & 31u, tok = t0 + t, kk = 32u * w + k;
+            const bool in_ = tok < pc.n && kk < pc.K;
+#if STAGE == 1
+            xs0[t * LD + k] = float16_t(in_ ? pc.X.v[tok * pc.x_stride + kk] * inv_s[t] * sc.v[kk] : 0.0);
+#else
+            xs0[t * LD + k] = float16_t(in_ ? pc.X0.v[tok * pc.x_stride + kk] : 0.0);
+            xs1[t * LD + k] = float16_t(in_ ? pc.X1.v[tok * pc.x_stride + kk] : 0.0);
+#endif
+        }
+        barrier();
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            const uint f = sg + nsg * q;
+            if (f < 8u) {  // uniform within the subgroup
+                const uint rb = f & 3u, tb = f >> 2;
+                [[unroll]] for (uint kk = 0u; kk < 32u; kk += 16u) {
+#ifdef CM_EMULATE
+                    EMU_MMA(outs, as0, xs0, f, kk)
+#if STAGE == 2
+                    EMU_MMA(emu1, as1, xs1, f, kk)
+#endif
+#else
+                    CM_A a;
+                    CM_B b;
+                    coopMatLoad(a, as0, rb * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, xs0, tb * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc0[q] = coopMatMulAdd(a, b, acc0[q]);
+#if STAGE == 2
+                    coopMatLoad(a, as1, rb * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(b, xs1, tb * 16u * LD + kk, LD, gl_CooperativeMatrixLayoutColumnMajor);
+                    acc1[q] = coopMatMulAdd(a, b, acc1[q]);
+#endif
+#endif
+                }
+            }
+        }
+    }
+    // Path 0 (stage 1: this workgroup's path) through shared memory, scaled per row in float32.
+    float y[16];
+    barrier();
+#ifndef CM_EMULATE
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        const uint f = sg + nsg * q;
+        if (f < 8u) coopMatStore(acc0[q], outs, (f >> 2) * 16u * TM + (f & 3u) * 16u, TM, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    barrier();
+#endif
+    for (uint e = 0u; e < 16u; e++) {  // element idx: token idx >> 6, row idx & 63
+        const uint idx = tid + 128u * e, m = m0 + (idx & 63u);
+#if STAGE == 1
+        FBuf so = p ? pc.so1 : pc.so0;
+#else
+        FBuf so = pc.so0;
+#endif
+        y[e] = m < pc.M ? outs[idx] * so.v[m] : 0.0;
+    }
+#if STAGE == 2
+    barrier();
+#ifdef CM_EMULATE
+    for (uint e = tid; e < TN * TM; e += 128u) outs[e] = emu1[e];
+#else
+    [[unroll]] for (uint q = 0u; q < 4u; q++) {
+        const uint f = sg + nsg * q;
+        if (f < 8u) coopMatStore(acc1[q], outs, (f >> 2) * 16u * TM + (f & 3u) * 16u, TM, gl_CooperativeMatrixLayoutColumnMajor);
+    }
+#endif
+    barrier();
+    for (uint e = 0u; e < 16u; e++) {
+        const uint idx = tid + 128u * e, m = m0 + (idx & 63u);
+        if (m < pc.M) y[e] += outs[idx] * pc.so1.v[m] + (pc.has_bias != 0u ? pc.bias.v[m] : 0.0);
+    }
+#endif
+    for (uint e = 0u; e < 16u; e++) {
+        const uint idx = tid + 128u * e, m = m0 + (idx & 63u), tok = t0 + (idx >> 6);
+        if (m >= pc.M || tok >= pc.n) continue;
+#if STAGE == 1
+        FBuf Y = p ? pc.Y1 : pc.Y0;
+        Y.v[tok * pc.y_stride + m] = y[e];
+#else
+        const uint o = tok * pc.y_stride + m;
+        pc.Y.v[o]    = pc.accumulate != 0u ? pc.Y.v[o] + y[e] : y[e];
+#endif
+    }
+}
