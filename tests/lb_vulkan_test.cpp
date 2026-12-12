@@ -150,6 +150,43 @@ int main() {
                       e);
             }
 
+    // Attention against a float64 reference: split-key decode (one chunk and several), the
+    // prefill kernel (16+ tokens) and the fallback (more than 8 query heads per KV head).
+    struct AttnShape { int H, Hk, D; };
+    for (AttnShape sh : {AttnShape{32, 8, 128}, AttnShape{14, 2, 64}, AttnShape{16, 8, 96}, AttnShape{12, 1, 128}})
+        for (int n : {1, 3, 15, 16, 40})
+            for (int pos0 : {0, 7, 700, 3000}) {
+                const int  q_dim = sh.H * sh.D, kv_dim = sh.Hk * sh.D, len = pos0 + n;
+                const auto Q = randv(static_cast<size_t>(n) * q_dim, rng), Kc = randv(static_cast<size_t>(len) * kv_dim, rng),
+                           Vc = randv(Kc.size(), rng);
+                std::vector<float> got(Q.size()), want(Q.size());
+                vk->attention(Q.data(), Kc.data(), Vc.data(), n, pos0, sh.H, sh.Hk, sh.D, got.data());
+                const double scale = 1.0 / std::sqrt(static_cast<double>(sh.D));
+                std::vector<double> s(len);
+                for (int i = 0; i < n; i++)
+                    for (int h = 0; h < sh.H; h++) {
+                        const int    kh = h / (sh.H / sh.Hk), L = pos0 + i + 1;
+                        const float *q  = &Q[static_cast<size_t>(i) * q_dim + h * sh.D];
+                        double       mx = -1e300, sum = 0;
+                        for (int j = 0; j < L; j++) {
+                            double d = 0;
+                            for (int e = 0; e < sh.D; e++) d += static_cast<double>(q[e]) * Kc[static_cast<size_t>(j) * kv_dim + kh * sh.D + e];
+                            s[j] = d * scale;
+                            mx   = std::max(mx, s[j]);
+                        }
+                        for (int j = 0; j < L; j++) sum += s[j] = std::exp(s[j] - mx);
+                        for (int e = 0; e < sh.D; e++) {
+                            double o = 0;
+                            for (int j = 0; j < L; j++) o += s[j] * Vc[static_cast<size_t>(j) * kv_dim + kh * sh.D + e];
+                            want[static_cast<size_t>(i) * q_dim + h * sh.D + e] = static_cast<float>(o / sum);
+                        }
+                    }
+                const double e = rel_err(got, want);
+                check(e < 2e-5, "attention H=" + std::to_string(sh.H) + "/" + std::to_string(sh.Hk) + " D=" + std::to_string(sh.D) +
+                                    " n=" + std::to_string(n) + " pos0=" + std::to_string(pos0),
+                      e);
+            }
+
     // Gate and up stage 2 with SwiGLU fused, against two stage-2 oracles.
     for (int n : {1, 4, 9, 15})
         for (int K : {64, 300}) {

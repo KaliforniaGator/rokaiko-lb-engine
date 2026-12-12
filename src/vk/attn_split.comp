@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Split-key causal attention for decode-sized batches (fewer than 16 tokens);
+// same Q, cache and output layout as attn.comp. A workgroup handles one KV head,
+// one chunk of `chunk` keys and one token, for all G = H / Hk query heads that
+// share the KV head, so each key and value is read once for the group.
+// Per block of 32 keys: two threads per key compute the G scores (vec4 loads,
+// halves summed with a shuffle); thread g < G updates head g's online softmax;
+// then every thread accumulates the values for dimensions tid and tid + 64.
+// With nch == 1 the normalized output goes to O; otherwise the unnormalized
+// partial sums and (max, sum) go to Part and ML for attn_merge.comp.
+// G <= 8, D % 8 == 0, D <= 128.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#define KB 32u
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer VBuf { vec4 v[]; };
+layout(push_constant, std430) uniform PC {
+    FBuf Q; VBuf Kc; FBuf Vc; FBuf O; FBuf Part; FBuf ML;
+    uint pos0, H, Hk, q_stride, kv_dim, D, chunk, nch;
+    float scale;
+} pc;
+
+shared vec4  qs[8u * 32u];  // [g][D / 4]
+shared float sc[8u * KB];   // scores, then probabilities: [g][key]
+shared float cs[8u];        // per-head rescale factor for the block
+
+void main() {
+    const uint kvh = gl_WorkGroupID.x, c = gl_WorkGroupID.y, i = gl_WorkGroupID.z, tid = gl_LocalInvocationID.x;
+    const uint G = pc.H / pc.Hk, D = pc.D, D4 = D / 4u, h0 = kvh * G;
+    const uint len = pc.pos0 + i + 1u, start = c * pc.chunk, end = min(start + pc.chunk, len);
+    const uint koff = kvh * D;
+    for (uint idx = tid; idx < G * D; idx += 64u) {
+        const uint g = idx / D, d = idx - g * D;
+        qs[g * 32u + (d >> 2)][d & 3u] = pc.Q.v[i * pc.q_stride + (h0 + g) * D + d] * pc.scale;
+    }
+    barrier();
+    float m = -1.0 / 0.0, l = 0.0;  // head tid's softmax state (threads tid < G)
+    float acc0[8], acc1[8];
+    for (uint g = 0u; g < 8u; g++) acc0[g] = acc1[g] = 0.0;
+    const uint jj = tid >> 1, half_ = tid & 1u, hd4 = D4 / 2u;
+    for (uint j0 = start; j0 < end; j0 += KB) {  // empty when the chunk starts past this token
+        const uint j     = j0 + jj;
+        const bool valid = j < end;
+        float      s[8];
+        for (uint g = 0u; g < 8u; g++) s[g] = 0.0;
+        if (valid) {
+            const uint kb = (j * pc.kv_dim + koff) / 4u + half_ * hd4;
+            for (uint e = 0u; e < hd4; e++) {
+                const vec4 k = pc.Kc.v[kb + e];
+                for (uint g = 0u; g < G; g++) s[g] += dot(qs[g * 32u + half_ * hd4 + e], k);
+            }
+        }
+        for (uint g = 0u; g < G; g++) {
+            const float t = s[g] + subgroupShuffleXor(s[g], 1u);
+            if (half_ == 0u) sc[g * KB + jj] = valid ? t : -1.0 / 0.0;
+        }
+        barrier();
+        const uint cnt = min(KB, end - j0);
+        if (tid < G) {
+            float bm = -1.0 / 0.0;
+            for (uint q = 0u; q < cnt; q++) bm = max(bm, sc[tid * KB + q]);
+            const float m_new = max(m, bm), corr = exp(m - m_new);  // m_new is finite: cnt >= 1
+            float       sum   = 0.0;
+            for (uint q = 0u; q < cnt; q++) {
+                const float p     = exp(sc[tid * KB + q] - m_new);
+                sc[tid * KB + q] = p;
+                sum += p;
+            }
+            l       = l * corr + sum;
+            m       = m_new;
+            cs[tid] = corr;
+        }
+        barrier();
+        for (uint g = 0u; g < G; g++) {
+            acc0[g] *= cs[g];
+            acc1[g] *= cs[g];
+        }
+        for (uint q = 0u; q < cnt; q++) {
+            const uint  vb = (j0 + q) * pc.kv_dim + koff;
+            const float v0 = tid < D ? pc.Vc.v[vb + tid] : 0.0, v1 = tid + 64u < D ? pc.Vc.v[vb + tid + 64u] : 0.0;
+            for (uint g = 0u; g < G; g++) {
+                const float p = sc[g * KB + q];
+                acc0[g] += p * v0;
+                acc1[g] += p * v1;
+            }
+        }
+        barrier();  // sc and cs are rewritten in the next block
+    }
+    if (pc.nch == 1u) {
+        if (tid < G) cs[tid] = 1.0 / l;
+        barrier();
+        for (uint g = 0u; g < G; g++) {
+            const uint o = i * pc.q_stride + (h0 + g) * D;
+            if (tid < D) pc.O.v[o + tid] = acc0[g] * cs[g];
+            if (tid + 64u < D) pc.O.v[o + tid + 64u] = acc1[g] * cs[g];
+        }
+        return;
+    }
+    for (uint g = 0u; g < G; g++) {
+        const uint r = (i * pc.H + h0 + g) * pc.nch + c;
+        if (tid < D) pc.Part.v[r * D + tid] = acc0[g];
+        if (tid + 64u < D) pc.Part.v[r * D + tid + 64u] = acc1[g];
+        if (tid == g) {
+            pc.ML.v[2u * r]      = m;  // -inf with l = 0 for an empty chunk
+            pc.ML.v[2u * r + 1u] = l;
+        }
+    }
+}

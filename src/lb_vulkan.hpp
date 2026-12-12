@@ -65,6 +65,11 @@ class VulkanKernels {
                 int M, int words, int K, const float * so0, const float * so1, bool accumulate, float * out,
                 const float * bias = nullptr);
 
+    // Causal attention for n new tokens at positions pos0.. (q: [n][H*D]; kc, vc: [pos0 + n][Hk*D], already
+    // holding the new tokens), as the model runs it: scaled by 1/sqrt(D), grouped-query heads. out: [n][H*D].
+    void attention(const float * q, const float * kc, const float * vc, int n, int pos0, int H, int Hk, int D,
+                   float * out);
+
     // out[i*M + m] = silu(gate) * up, each computed as stage2 without accumulate; n < 16. A, S and so are
     // ordered gate path 0, gate path 1, up path 0, up path 1.
     void glu(const float * const A[4], int n, int x_stride, const uint32_t * const S[4], int M, int words, int K,

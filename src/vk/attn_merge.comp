@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KaliforniaGator and the Rokaiko LB Engine contributors
+// Combines the per-chunk results of attn_split.comp: one workgroup per (head, token).
+//   O = sum_c e^(m_c - M) acc_c / sum_c e^(m_c - M) l_c, M = max_c m_c.
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant, std430) uniform PC {
+    FBuf Part; FBuf ML; FBuf O;
+    uint H, q_stride, D, nch;
+} pc;
+
+void main() {
+    const uint h = gl_WorkGroupID.x, i = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint r0 = (i * pc.H + h) * pc.nch;
+    float      M = -1.0 / 0.0;
+    for (uint c = 0u; c < pc.nch; c++) M = max(M, pc.ML.v[2u * (r0 + c)]);  // chunk 0 is never empty
+    float L = 0.0, a0 = 0.0, a1 = 0.0;
+    for (uint c = 0u; c < pc.nch; c++) {
+        const float w = exp(pc.ML.v[2u * (r0 + c)] - M);
+        L += w * pc.ML.v[2u * (r0 + c) + 1u];
+        const uint b = (r0 + c) * pc.D;
+        if (tid < pc.D) a0 += w * pc.Part.v[b + tid];
+        if (tid + 64u < pc.D) a1 += w * pc.Part.v[b + tid + 64u];
+    }
+    const uint o = i * pc.q_stride + h * pc.D;
+    if (tid < pc.D) pc.O.v[o + tid] = a0 / L;
+    if (tid + 64u < pc.D) pc.O.v[o + tid + 64u] = a1 / L;
+}

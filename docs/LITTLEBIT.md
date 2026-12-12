@@ -332,4 +332,16 @@ For comparison, Qwen3-8B Q4_K_M from llama.cpp is about 5.0 GB, but its quality 
   - **Qwen2 q/k/v biases in stage 2.**
 
   The kernel test checks each fused path against the CPU kernels. On Qwen3-8B the logits still match the CPU backend (log-sum-exp within 5.5e-5, same top token at all 398 positions), and perplexity is unchanged. Decode after a short prompt on the M5 through MoltenVK went from about 67 to 106 tok/s on Qwen3-0.6B and from 37.6 to 40.6 tok/s on Qwen3-8B; prefill is unchanged.
-- **Next:** cooperative matrices (`VK_KHR_cooperative_matrix`) or packed FP16 for the sign stages where the driver has them, a split-key attention for long-context decode, and timings on real Windows GPUs.
+- **Split-key decode attention (2026-12-11):** below 16 tokens, attention runs as `attn_split.comp` plus `attn_merge.comp`. A workgroup takes one KV head, one chunk of keys and one token, and computes all the query heads that share that KV head (up to 8), so each key and value is read once per group. Key reads are vectorized, two threads per key; values are read by dimension. The chunk size grows with the context so that about 256 workgroups run (at least 64 keys, at most 64 chunks). Each chunk writes its unnormalized output with its softmax max and sum, and the merge pass combines them. With a single chunk the kernel writes the final output itself, so short contexts pay no extra barrier. Shapes with more than 8 query heads per KV head, or head sizes that are not multiples of 8, keep the old kernel. The kernel test checks all three attention kernels against a float64 reference (up to 3,000 cached tokens). Decode on the M5 through MoltenVK:
+
+  | Model, context | Before | Split-key | Metal |
+  |---|---|---|---|
+  | Qwen3-0.6B, 16 tokens | 97 tok/s | 97 tok/s | 318 tok/s |
+  | Qwen3-0.6B, 667 tokens | 53 tok/s | 95 tok/s | 231 tok/s |
+  | Qwen3-0.6B, 2,112 tokens | 25 tok/s | 74 tok/s | 144 tok/s |
+  | Qwen3-8B, 16 tokens | 41 tok/s | 40 tok/s | 74 tok/s |
+  | Qwen3-8B, 667 tokens | 27 tok/s | 37 tok/s | 68 tok/s |
+  | Qwen3-8B, 2,112 tokens | 15 tok/s | 31 tok/s | 48 tok/s |
+
+  The short-context numbers differ from the earlier fusion measurements because of run-to-run and thermal variation; this table was measured in one session.
+- **Next:** cooperative matrices (`VK_KHR_cooperative_matrix`) or packed FP16 for the sign stages where the driver has them, and timings on real Windows GPUs.

@@ -141,6 +141,15 @@ struct PcAttn {
     uint32_t pos0, H, Hk, q_stride, kv_dim, D;
     float    scale;
 };
+struct PcAttnSplit {
+    uint64_t Q, Kc, Vc, O, Part, ML;
+    uint32_t pos0, H, Hk, q_stride, kv_dim, D, chunk, nch;
+    float    scale;
+};
+struct PcAttnMerge {
+    uint64_t Part, ML, O;
+    uint32_t H, q_stride, D, nch;
+};
 struct PcAttnPrefill {
     uint64_t Q, Kc, Vc, O;
     uint32_t pos0, H, Hk, q_stride, kv_dim, D, n;
@@ -149,7 +158,8 @@ struct PcAttnPrefill {
 constexpr uint32_t kPushBytes = 128;
 static_assert(sizeof(PcStage1) <= kPushBytes && sizeof(PcStage2) <= kPushBytes && sizeof(PcGlu) <= kPushBytes &&
                   sizeof(PcAttn) <= kPushBytes &&
-                  sizeof(PcRope) <= kPushBytes && sizeof(PcAttnPrefill) <= kPushBytes,
+                  sizeof(PcRope) <= kPushBytes && sizeof(PcAttnPrefill) <= kPushBytes &&
+                  sizeof(PcAttnSplit) <= kPushBytes,
               "push constants exceed the guaranteed 128 bytes");
 
 // The matrix kernels compute kRowsPerGroup rows per workgroup (RW in binmv.comp
@@ -708,6 +718,50 @@ void linears(const Ctx & ctx, uint32_t n, float eps, std::initializer_list<LinCa
     }
 }
 
+// Attention for n tokens at positions pos0.. against the KV cache (see attn*.comp).
+//   n >= kTiledMinTokens: attn_prefill, 16 queries per workgroup.
+//   otherwise: attn_split, the keys split into chunks across workgroups so a
+//   short batch still fills the GPU, then attn_merge (skipped with one chunk).
+//   attn: the fallback for shapes the others do not take.
+// part and ml: scratch of at least attn_scratch() floats each.
+struct AttnArgs {
+    VkDeviceAddress q, kc, vc, out;
+    uint32_t        n, pos0, H, Hk, D, q_stride, kv_dim;
+};
+constexpr uint32_t kAttnMaxChunks = 64, kAttnMinChunk = 64, kAttnTargetGroups = 256;
+
+uint32_t attn_chunk(uint32_t len, uint32_t groups) {
+    const uint32_t want  = std::clamp(ceil_div(kAttnTargetGroups, groups), 1u, kAttnMaxChunks);
+    const uint32_t chunk = std::max(kAttnMinChunk, 32 * ceil_div(ceil_div(len, want), 32));
+    return chunk;
+}
+
+// Floats of scratch (partial outputs, then max and sum pairs) for up to n_max tokens.
+std::pair<size_t, size_t> attn_scratch(uint32_t n_max, uint32_t H, uint32_t D) {
+    const size_t rows = static_cast<size_t>(std::min(n_max, kTiledMinTokens - 1)) * H * kAttnMaxChunks;
+    return {rows * D, rows * 2};
+}
+
+bool attn_split_ok(uint32_t H, uint32_t Hk, uint32_t D) { return H / Hk <= 8 && D % 8 == 0 && D <= 128; }
+
+void attention(const Ctx & x, const AttnArgs & a, VkDeviceAddress part, VkDeviceAddress ml) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(a.D));
+    if (a.n >= kTiledMinTokens && a.D % 4 == 0)
+        return x.dispatch("attn_prefill",
+                          PcAttnPrefill{a.q, a.kc, a.vc, a.out, a.pos0, a.H, a.Hk, a.q_stride, a.kv_dim, a.D, a.n, scale},
+                          a.H, ceil_div(a.n, kAttnQueries));
+    if (a.n < kTiledMinTokens && attn_split_ok(a.H, a.Hk, a.D)) {
+        const uint32_t len = a.pos0 + a.n, chunk = attn_chunk(len, a.Hk * a.n), nch = ceil_div(len, chunk);
+        x.dispatch("attn_split",
+                   PcAttnSplit{a.q, a.kc, a.vc, a.out, part, ml, a.pos0, a.H, a.Hk, a.q_stride, a.kv_dim, a.D, chunk, nch,
+                               scale},
+                   a.Hk, nch, a.n);
+        if (nch > 1) x.dispatch("attn_merge", PcAttnMerge{part, ml, a.out, a.H, a.q_stride, a.D, nch}, a.H, a.n);
+        return;
+    }
+    x.dispatch("attn", PcAttn{a.q, a.kc, a.vc, a.out, a.pos0, a.H, a.Hk, a.q_stride, a.kv_dim, a.D, scale}, a.H, a.n);
+}
+
 bool same_shape(const Lin & a, const Lin & b) {
     return a.d_out == b.d_out && a.d_in == b.d_in && a.r == b.r && a.u_words == b.u_words && a.v_words == b.v_words;
 }
@@ -733,7 +787,7 @@ struct VulkanModel::Impl {
     uint32_t                 kpad_max = 0;
 
     int    cap = 0, cap_rows = 0;
-    Buffer tok, h, xn, q, att, g, u, logits;
+    Buffer tok, h, xn, q, att, g, u, logits, apart, aml;
     Buffer t[6];  // stage-1 scratch: two per concurrent layer (q, k, v or gate, up)
 
     void ensure(int n, int rows) {
@@ -748,6 +802,9 @@ struct VulkanModel::Impl {
             for (Buffer & b : t) b = ctx.buffer(N * kpad_max * 4, Mem::Device);
             g              = ctx.buffer(N * c.n_ff * 4, Mem::Device);
             u              = ctx.buffer(N * c.n_ff * 4, Mem::Device);
+            const auto sz  = attn_scratch(static_cast<uint32_t>(n), c.n_head, c.head_dim);
+            apart          = ctx.buffer(sz.first * 4, Mem::Device);
+            aml            = ctx.buffer(sz.second * 4, Mem::Device);
             cap            = n;
         }
         if (rows > cap_rows) {
@@ -923,11 +980,7 @@ void VulkanModel::eval(const int32_t * tokens, int n, int pos, bool all_logits, 
             x.dispatch("rope", PcRope{q, L.q_norm, I.cosb.addr, I.sinb.addr, H, q_dim, P0, D, norm, c.rms_eps}, H, N, 1,
                        false);
             x.dispatch("rope", PcRope{kc_new, L.k_norm, I.cosb.addr, I.sinb.addr, Hk, kv_dim, P0, D, norm, c.rms_eps}, Hk, N);
-            const float scale = 1.0f / std::sqrt(static_cast<float>(D));
-            if (N >= kTiledMinTokens && D % 4 == 0)
-                x.dispatch("attn_prefill", PcAttnPrefill{q, kc, vc, att, P0, H, Hk, q_dim, kv_dim, D, N, scale}, H,
-                           ceil_div(N, kAttnQueries));
-            else x.dispatch("attn", PcAttn{q, kc, vc, att, P0, H, Hk, q_dim, kv_dim, D, scale}, H, N);
+            attention(x, {q, kc, vc, att, N, P0, H, Hk, D, q_dim, kv_dim}, I.apart.addr, I.aml.addr);
 
             linears(x, N, eps, {{&L.o, att, h, t[0], t[1], 0, q_dim, E, true}});  // residual add
             const LinCall gate{&L.gate, h, g, t[0], t[1], 0, E, FF, false, true}, up{&L.up, h, u, t[2], t[3], 0, E, FF, false, true};
@@ -1010,6 +1063,22 @@ void VulkanKernels::stage2(const float * A0, const float * A1, int n, int x_stri
                       accumulate ? 1u : 0u, bias ? 1u : 0u});
     });
     std::memcpy(out, y.map, yb);
+}
+
+void VulkanKernels::attention(const float * q, const float * kc, const float * vc, int n, int pos0, int H, int Hk,
+                              int D, float * out) {
+    Impl &         I = *impl_;
+    const uint32_t kv_dim = static_cast<uint32_t>(Hk * D), q_dim = static_cast<uint32_t>(H * D);
+    const size_t   qb = static_cast<size_t>(n) * q_dim * 4, kvb = static_cast<size_t>(pos0 + n) * kv_dim * 4;
+    const auto     sz = attn_scratch(static_cast<uint32_t>(n), static_cast<uint32_t>(H), static_cast<uint32_t>(D));
+    Buffer bq = I.in(q, qb), bk = I.in(kc, kvb), bv = I.in(vc, kvb), o = I.out(qb),
+           part = I.ctx.buffer(std::max<size_t>(sz.first, 1) * 4, Mem::Device), ml = I.ctx.buffer(std::max<size_t>(sz.second, 1) * 4, Mem::Device);
+    I.ctx.run([&] {
+        rokaiko::lb::attention(I.ctx, {bq.addr, bk.addr, bv.addr, o.addr, static_cast<uint32_t>(n), static_cast<uint32_t>(pos0),
+                                       static_cast<uint32_t>(H), static_cast<uint32_t>(Hk), static_cast<uint32_t>(D), q_dim, kv_dim},
+                               part.addr, ml.addr);
+    });
+    std::memcpy(out, o.map, qb);
 }
 
 void VulkanKernels::glu(const float * const A[4], int n, int x_stride, const uint32_t * const S[4], int M, int words,
