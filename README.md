@@ -56,6 +56,12 @@ The perplexity matches the model card to four significant figures, which checks 
 - Python 3 with NumPy for the reference checks
 - Python 3 with NumPy, only for the scripts in `scripts/`
 
+## Download
+
+Ready-made builds of `rokaiko-lb-run` and `rokaiko-lb-convert` are on the [Releases page](https://github.com/KaliforniaGator/rokaiko-lb-engine/releases) once a version is published: macOS (Apple Silicon), Linux and Windows (x86-64 and arm64). Each tool is one self-contained file with nothing else to install. The x86-64 builds need AVX2 and FMA; the Linux builds need glibc 2.35 or later.
+
+To make a release, set `VERSION` in `CMakeLists.txt`, update [packaging/RELEASE-NOTES.md](packaging/RELEASE-NOTES.md), and push a matching tag (`v0.1.0`). [release.yml](.github/workflows/release.yml) builds the packages, tests each one on a fresh machine and attaches them to a draft release for you to publish.
+
 ## Build
 
 ```bash
@@ -70,6 +76,7 @@ This fetches nlohmann/json and the pinned llama.cpp release (v1.1.0). llama.cpp 
 - `-DLB_BUILD_TOOLS=OFF` builds only the engine library (`lb-engine`) and its tests, with no llama.cpp at all.
 - `-DLB_METAL=OFF` leaves out the Metal backend on macOS.
 - `-DLB_BLAS=accelerate|openblas|builtin` picks the dense matrix multiply used by the CPU backend's prefill: Accelerate is the macOS default; the built-in kernel is the Linux default and needs nothing; `openblas` uses OpenBLAS (`libopenblas-dev`) and is faster for long prompts.
+- `-DLB_STATIC_RUNTIME=ON` links the C++ runtime into the tools on Linux and Windows, as the release downloads do.
 - `-DLB_X86_AVX2=OFF` gives x86-64 CPUs without AVX2 and FMA (before 2013) the scalar kernels. arm64 always uses NEON.
 
 On Linux the same commands build the CPU backend; `rokaiko-lb-run` defaults to `--backend cpu` there and reports its kernels (for example `cpu avx2/builtin`). The CPU backend is checked against the float64 reference with NEON, AVX2 and scalar kernels (`scripts/test-families.sh`), on Linux and Windows, x86-64 and arm64, in CI on every push. It computes the same thing as the Metal backend but is much slower for long prompts.

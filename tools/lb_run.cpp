@@ -72,6 +72,11 @@
 #include "lb_model.hpp"
 #include "llama.h"
 
+// The release version, set by CMake.
+#if !defined(LB_VERSION)
+#define LB_VERSION "dev"
+#endif
+
 using namespace rokaiko::lb;
 using json = nlohmann::ordered_json;
 
@@ -199,6 +204,37 @@ std::string wikitext_join(const std::string & raw) {
     return out;
 }
 
+const char * const kHelp =
+    "rokaiko-lb-run runs LittleBit models (not ordinary GGUF files).\n"
+    "\n"
+    "  rokaiko-lb-run --model model.gguf --chat \"Write a haiku.\" --greedy 64\n"
+    "\n"
+    "Input (one of):\n"
+    "  --chat TEXT         a message, formatted with the model's chat template\n"
+    "  --prompt-file F     the same, read from a file (with --bench)\n"
+    "  --text TEXT         plain text\n"
+    "  --tokens 1,2,3      token ids\n"
+    "  --ppl FILE          measure perplexity on a text file [--chunks K]\n"
+    "  --score FILE        score reference solutions from a JSON file\n"
+    "\n"
+    "Options:\n"
+    "  --model FILE        LittleBit GGUF, or a LittleBit model.safetensors with --vocab\n"
+    "  --vocab FILE        vocab-only GGUF (needed for safetensors)\n"
+    "  --backend NAME      "
+#if defined(LB_HAVE_METAL)
+    "metal, "
+#endif
+#if defined(LB_HAVE_VULKAN)
+    "vulkan, "
+#endif
+    "cpu\n"
+    "  --greedy N          generate N tokens\n"
+    "  --ctx C             context length\n"
+    "  --threads T         CPU threads (default 8)\n"
+    "  --bench REPS        print timings as JSON [--warmup W] [--max-tokens N]\n"
+    "  --dump FILE         write token ids and top logits as JSON\n"
+    "  --version, --help\n";
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -231,13 +267,20 @@ int main(int argc, char ** argv) {
         else if (a == "--max-tokens") max_tokens = std::stoi(next());
         else if (a == "--prompt-file") prompt_file = next();
         else if (a == "--score") score_path = next();
+        else if (a == "--version") {
+            std::printf("rokaiko-lb-run %s\n", LB_VERSION);
+            return 0;
+        } else if (a == "--help" || a == "-h") {
+            std::fputs(kHelp, stdout);
+            return 0;
+        }
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
         }
     }
     if (model_path.empty()) {
-        std::fprintf(stderr, "--model is required\n");
+        std::fprintf(stderr, "--model is required (--help lists the options)\n");
         return 2;
     }
     // --vocab none: no tokenizer (synthetic test models); only --tokens works and output is token ids.

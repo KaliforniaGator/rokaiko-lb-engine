@@ -48,6 +48,11 @@
 #include "lb_quant.hpp"
 #include "ggml.h"
 
+// The release version, set by CMake.
+#if !defined(LB_VERSION)
+#define LB_VERSION "dev"
+#endif
+
 using namespace rokaiko::lb;
 using json = nlohmann::json;
 
@@ -256,6 +261,10 @@ int main(int argc, char ** argv) {
             }
             return argv[++i];
         };
+        if (a == "--version") {
+            std::printf("rokaiko-lb-convert %s\n", LB_VERSION);
+            return 0;
+        }
         if (a == "--name") name = next();
         else if (a == "--license") license = next();
         else if (a == "--source-url") source_url = next();
@@ -278,7 +287,7 @@ int main(int argc, char ** argv) {
     if (dir.empty() || out.empty()) {
         std::fprintf(stderr,
                      "usage: rokaiko-lb-convert <hf_model_dir> <out.gguf> [--name NAME] [--license L] "
-                     "[--source-url URL] [--no-verify] [--embd-type T] [--output-type T]\n");
+                     "[--source-url URL] [--no-verify] [--embd-type T] [--output-type T] [--version]\n");
         return 2;
     }
     const auto t0 = std::chrono::steady_clock::now();

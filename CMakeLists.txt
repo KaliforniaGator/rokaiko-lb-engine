@@ -36,6 +36,12 @@ option(LB_SIMD_SCALAR "Use the scalar CPU kernels even where SIMD is available (
 # Vulkan GPU backend (LB-9): Windows and Linux GPUs; on macOS through MoltenVK for development.
 # Needs glslangValidator (fetched and built if not installed); the Vulkan loader is opened at run time.
 option(LB_VULKAN "Build the Vulkan backend" OFF)
+# Release downloads: no C++ runtime to install. Linux still uses the system's glibc.
+option(LB_STATIC_RUNTIME "Link the C++ runtime into the tools (Windows and Linux)" OFF)
+if(LB_STATIC_RUNTIME AND WIN32)
+  set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 if(LB_METAL)
   enable_language(OBJC OBJCXX)
 endif()
@@ -264,6 +270,17 @@ if(LB_BUILD_TOOLS)
     target_sources(rokaiko-lb-convert PRIVATE tools/utf8.manifest)
     target_link_libraries(rokaiko-lb-run PRIVATE psapi)
   endif()
+  foreach(tool rokaiko-lb-run rokaiko-lb-convert)
+    target_compile_definitions(${tool} PRIVATE LB_VERSION="${PROJECT_VERSION}")
+    if(LB_STATIC_RUNTIME AND NOT WIN32 AND NOT APPLE)
+      target_link_options(${tool} PRIVATE -static-libstdc++ -static-libgcc)
+    endif()
+  endforeach()
+
+  # The release download: cmake --install build --component lb-tools --prefix DIR
+  install(TARGETS rokaiko-lb-run rokaiko-lb-convert RUNTIME DESTINATION . COMPONENT lb-tools)
+  install(FILES LICENSE NOTICE packaging/THIRD-PARTY-NOTICES.txt DESTINATION . COMPONENT lb-tools)
+  install(FILES packaging/README.txt DESTINATION . COMPONENT lb-tools)
 endif()
 
 if(LB_BUILD_TESTS)
