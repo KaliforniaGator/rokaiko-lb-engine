@@ -176,10 +176,14 @@ jobs:
       - name: Unpack
         run: |
           cd download
-          if [ "$RUNNER_OS" = Windows ]; then unzip -q "$PACKAGE.zip"; else tar xzf "$PACKAGE.tar.gz"; fi
+          if [ "$RUNNER_OS" = Windows ]; then cmake -E tar xf "$PACKAGE.zip"; else tar xzf "$PACKAGE.tar.gz"; fi
           for f in LICENSE NOTICE THIRD-PARTY-NOTICES.txt README.txt; do [ -s "$PACKAGE/$f" ] || { echo "::error::$f is missing"; exit 1; }; done
           [ "$("$PACKAGE/rokaiko-lb-run" --version | tr -d '\r')" = "rokaiko-lb-run $VERSION" ]
           [ "$("$PACKAGE/rokaiko-lb-convert" --version | tr -d '\r')" = "rokaiko-lb-convert $VERSION" ]
+          # Hosted Macs cannot run the Metal backend, so at least check that it is built in.
+          # Before publishing, run the family checks on a real Mac with the macOS package.
+          gpu=vulkan; [ "$RUNNER_OS" != macOS ] || gpu=metal
+          "$PACKAGE/rokaiko-lb-run" --help | grep -q -- "--backend NAME.*$gpu" || { echo "::error::no $gpu backend in this package"; exit 1; }
 
       - name: Family checks against the float64 reference
         env:

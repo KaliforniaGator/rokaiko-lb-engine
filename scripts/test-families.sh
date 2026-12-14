@@ -68,7 +68,7 @@ variant() {  # name, make_synthetic args...
 "$CONVERT" "$PROBE_DIR" "$PROBE_DIR/m.gguf" --no-tokenizer --embd-type bf16 --output-type bf16 >/dev/null 2>&1
 PROBE="$("$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend metal 2>&1)" && METAL=1
 [[ "$PROBE" == *"prefill kernels tensor"* ]] && TENSOR=1
-[ "$METAL" = 1 ] || echo "(no Metal backend in this build)"
+[ "$METAL" = 1 ] || echo "(no Metal backend or device: skipped)"
 VK_PROBE="$("$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend vulkan 2>&1)" && VULKAN=1
 [[ "$VK_PROBE" == *"ROKAIKO_LB_VULKAN_COOPMAT=1"* ]] && COOPMAT=1
 VK_EMU="$(ROKAIKO_LB_VULKAN_COOPMAT=emulate "$RUN" --model "$PROBE_DIR/m.gguf" --vocab none --tokens 1 --backend vulkan 2>&1 || true)"
